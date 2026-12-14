@@ -1,5 +1,5 @@
 <script setup>
-import { isVideoFile, getImageDataUrl, getVideoDetails } from '@/utils/media'
+import { isVideoFile, getImageDataUrl, getVideoDetails, requestDeviceOrientationPermission } from '@/utils/media'
 
 const props = defineProps({
     eventDetails: {
@@ -65,7 +65,29 @@ const handleAction = (item, isReplace = false) => {
 }
 
 const openCamera = (item, isReplace = false) => {
+    requestDeviceOrientationPermission()
     emit('open-camera', { ...item, isReplace: Boolean(isReplace || item.captured) })
+}
+
+const momentOrientations = reactive({})
+
+const handleMomentMediaLoad = (item, event) => {
+    const el = event?.target
+    if (!item || !el) return
+    const w = el.naturalWidth || el.videoWidth || 0
+    const h = el.naturalHeight || el.videoHeight || 0
+    if (w > 0 && h > 0) {
+        momentOrientations[String(item.id)] = w > h * 1.1 ? 'landscape' : 'portrait'
+    }
+}
+
+const isLandscapeMoment = (item) => {
+    if (!item || !item.captured && !item.isUploading) return false
+    const detected = momentOrientations[String(item.id)]
+    if (detected) return detected === 'landscape'
+    if (item.orientation) return item.orientation === 'landscape'
+    if (item.width && item.height) return item.width > item.height * 1.1
+    return false
 }
 
 const handleFileSelected = async (event) => {
@@ -117,6 +139,29 @@ const handleFileSelected = async (event) => {
     }
 }
 
+const failedChecklistThumbs = reactive({})
+
+const isVideoUrl = (url) => {
+    if (!url || typeof url !== 'string') return false
+    return /\.(mp4|webm|mov|m4v|3gp|mkv|avi)(?:$|\?|#)/i.test(url.trim())
+}
+
+const getChecklistVideoSrc = (item) => {
+    const raw = item.videoUrl || item.fullImage || item.image || ''
+    if (!raw) return ''
+    return raw.includes('#') ? raw : `${raw}#t=0.1`
+}
+
+const handleChecklistImgError = (item, e) => {
+    if (item.isVideo || isVideoUrl(item.videoUrl) || isVideoUrl(item.fullImage)) {
+        failedChecklistThumbs[String(item.id)] = true
+        return
+    }
+    if (item.fullImage && !isVideoUrl(item.fullImage) && e.target.src !== item.fullImage) {
+        e.target.src = item.fullImage
+    }
+}
+
 const openMomentLightbox = (item) => {
     emit('open-lightbox', item)
 }
@@ -151,6 +196,7 @@ const openMomentLightbox = (item) => {
                     <div class="moment-item__thumb-frame" :class="{
                         'is-uploading': item.isUploading,
                         'is-success': item.showSuccessCheck,
+                        'is-landscape': isLandscapeMoment(item),
                     }" :style="{
                         '--count': `${item.uploadPercent || 0}%`,
                         '--upload-pct': `${item.uploadPercent || 0}%`,
@@ -158,8 +204,17 @@ const openMomentLightbox = (item) => {
                         <!-- Thumbnail if uploaded or currently uploading preview -->
                         <div v-if="(item.captured || item.isUploading) && item.image" class="moment-item__thumb-wrap"
                             @click="item.captured && openMomentLightbox(item)">
-                            <img :alt="item.title" class="moment-item__thumb-img" :src="item.image"
-                                @error="(e) => { if (item.fullImage && e.target.src !== item.fullImage) e.target.src = item.fullImage }">
+                            <video
+                                v-if="(item.isVideo || isVideoUrl(item.videoUrl) || isVideoUrl(item.fullImage)) && (isVideoUrl(item.image) || failedChecklistThumbs[String(item.id)])"
+                                class="moment-item__thumb-img" muted playsinline preload="metadata"
+                                @loadedmetadata="handleMomentMediaLoad(item, $event)">
+                                <source :src="getChecklistVideoSrc(item)" type="video/mp4" />
+                                <source :src="getChecklistVideoSrc(item)" type="video/quicktime" />
+                                <source :src="getChecklistVideoSrc(item)" />
+                            </video>
+                            <img v-else :alt="item.title" class="moment-item__thumb-img" :src="item.image"
+                                @load="handleMomentMediaLoad(item, $event)"
+                                @error="handleChecklistImgError(item, $event)">
 
                             <!-- Video Play Badge if Video -->
                             <div v-if="item.isVideo && item.captured && !item.isUploading && !item.showSuccessCheck"

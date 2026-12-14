@@ -715,28 +715,91 @@ export function getResizedStorageUrl(urlOrKey, explicitStorageKey = null, { widt
     return fullUrl
 }
 
+// Helper: Extract guest code from photo metadata or R2 storageKey/URLs
+// Storage key pattern: <root>/events/<eventCode>/<guestCode>/<checklistId|quick-snaps>/<file>
+export function extractPhotoGuestCode(item) {
+    if (!item) return null
+
+    const explicitCode = item.guestCode || item.guest_code
+    if (explicitCode && typeof explicitCode === 'string') {
+        const cleaned = explicitCode.trim()
+        if (cleaned && cleaned.toLowerCase() !== 'guest') {
+            return cleaned
+        }
+    }
+
+    const urls = [item.storageKey, item.storage_key, item.fullUrl, item.thumbnailUrl, item.url].filter(Boolean)
+    for (const rawUrl of urls) {
+        if (typeof rawUrl !== 'string') continue
+        const match = rawUrl.match(/events\/[^/]+\/([^/]+)\/[^/]+/)
+        if (match && match[1]) {
+            const candidate = match[1].trim()
+            if (candidate && candidate.toLowerCase() !== 'guest') {
+                return candidate
+            }
+        }
+    }
+
+    return null
+}
+
+const VIDEO_EXT_REGEX = /\.(mp4|webm|mov|m4v|3gp|mkv|avi)(?:$|\?|#)/i
+
+export function isVideoUrl(url) {
+    if (!url || typeof url !== 'string') return false
+    return VIDEO_EXT_REGEX.test(url.trim())
+}
+
+export function isVideoPhoto(photo, resolvedUrl = '') {
+    if (!photo) return false
+    return Boolean(
+        photo.isVideo ||
+        photo.type === 'video' ||
+        photo.mimeType?.toLowerCase().startsWith('video/') ||
+        isVideoUrl(photo.fileName) ||
+        isVideoUrl(photo.url) ||
+        isVideoUrl(photo.fullUrl) ||
+        isVideoUrl(photo.storageKey) ||
+        isVideoUrl(photo.storage_key) ||
+        isVideoUrl(resolvedUrl),
+    )
+}
+
+// Helper: Resolve thumbnail URL without overwriting video _thumb.jpg with the .mp4/.webm/.mov storageKey
+export function resolveMediaThumbnailUrl(photo, isVideo = false) {
+    if (!photo) return ''
+    const photoKey = photo?.storageKey || photo?.storage_key || null
+    const rawThumbInput = photo.thumbnailUrl || ''
+
+    if (isVideo) {
+        if (rawThumbInput && !isVideoUrl(rawThumbInput)) {
+            return resolveStorageUrl(rawThumbInput)
+        }
+        if (photoKey && typeof photoKey === 'string') {
+            const cleanKey = photoKey.trim().replace(/^\/+/, '')
+            if (cleanKey && !cleanKey.includes('/api/photos/') && !cleanKey.startsWith('api/photos/')) {
+                const thumbKey = cleanKey.replace(/\.[^.]+$/, '_thumb.jpg')
+                return `${storageDomain}/${thumbKey}`
+            }
+        }
+        if (photo.url && !isVideoUrl(photo.url)) {
+            return resolveStorageUrl(photo.url)
+        }
+    }
+
+    return resolveStorageUrl(photo.thumbnailUrl || photo.url || '', photoKey)
+}
+
 // Helper: Transform API / WebSocket photo to media item
 export function mapPhotoToMediaItem(photo, checklistList = []) {
     const photoKey = photo?.storageKey || photo?.storage_key || null
-    const rawThumb = resolveStorageUrl(photo.thumbnailUrl || photo.url || '', photoKey)
     const rawFull = resolveStorageUrl(photo.fullUrl || photo.url || '', photoKey)
     const likesCount = Number(photo.likesCount ?? photo.likes ?? 0)
 
-    const isVideo = Boolean(
-        photo.isVideo ||
-        photo.type === 'video' ||
-        photo.mimeType?.startsWith('video/') ||
-        photo.fileName?.endsWith('.mp4') ||
-        photo.fileName?.endsWith('.webm') ||
-        rawFull.endsWith('.mp4') ||
-        rawFull.endsWith('.webm'),
-    )
+    const isVideo = isVideoPhoto(photo, rawFull)
 
-    let finalThumb = rawThumb
-    if (isVideo && photoKey && (!finalThumb || finalThumb.endsWith('.mp4') || finalThumb.endsWith('.webm'))) {
-        const thumbKey = photoKey.replace(/\.[^.]+$/, '_thumb.jpg')
-        finalThumb = `${storageDomain}/${thumbKey}`
-    }
+    const finalThumb = resolveMediaThumbnailUrl(photo, isVideo) || rawFull
+    const guestCode = extractPhotoGuestCode(photo)
 
     const catKey = extractPhotoCategoryKey({
         storageKey: photoKey,
@@ -776,6 +839,7 @@ export function mapPhotoToMediaItem(photo, checklistList = []) {
         videoBlob: photo.videoBlob || photo.blob || null,
         duration: photo.duration || (isVideo ? '0:30' : undefined),
         guest: photo.uploadedBy || 'Guest',
+        guestCode,
         checklistId: photo.checklistId ?? null,
         category,
         categoryLabel,
@@ -785,6 +849,9 @@ export function mapPhotoToMediaItem(photo, checklistList = []) {
         likes: likesCount,
         likesCount: likesCount,
         isLiked: Boolean(photo.isLiked),
+        width: photo.width || null,
+        height: photo.height || null,
+        orientation: photo.orientation || (photo.width && photo.height ? (photo.width > photo.height ? 'landscape' : 'portrait') : null),
         time: formatRelativeTime(photo.createdAt),
         createdAt: photo.createdAt,
     }
@@ -802,6 +869,7 @@ export const useEventVaultStore = defineStore('eventVault', () => {
     const isLoadingPhotos = ref(false)
     const isLoadingMore = ref(false)
     const isInitialLoaded = ref(false)
+    const fetchedCategories = new Set()
 
     // Quests Checklist & Quick Drop
     const dynamicChecklist = ref([])
@@ -905,6 +973,7 @@ export const useEventVaultStore = defineStore('eventVault', () => {
             currentPage.value = 1
             totalPhotos.value = 0
             hasMore.value = false
+            fetchedCategories.clear()
             closeWebSocket()
         }
     }
@@ -925,14 +994,22 @@ export const useEventVaultStore = defineStore('eventVault', () => {
                 category: demoCat ? demoCat.category : 'reception',
                 categoryLabel: demoCat ? demoCat.label : 'Reception',
                 captured: existing ? existing.captured : false,
+                photoId: existing ? existing.photoId : null,
+                storageKey: existing ? existing.storageKey : null,
+                storage_key: existing ? existing.storage_key : null,
                 image: existing ? existing.image : null,
                 fullImage: existing ? existing.fullImage : null,
                 isVideo: existing ? existing.isVideo : false,
                 videoUrl: existing ? existing.videoUrl : null,
+                videoBlob: existing ? existing.videoBlob : null,
                 guest: existing ? existing.guest : null,
-                isUploading: false,
-                uploadPercent: 0,
-                showSuccessCheck: false,
+                guestCode: existing ? existing.guestCode : null,
+                time: existing ? existing.time : null,
+                likes: existing ? existing.likes : 0,
+                isLiked: existing ? existing.isLiked : false,
+                isUploading: existing ? existing.isUploading : false,
+                uploadPercent: existing ? existing.uploadPercent : 0,
+                showSuccessCheck: existing ? existing.showSuccessCheck : false,
             }
         })
     }
@@ -1114,25 +1191,18 @@ export const useEventVaultStore = defineStore('eventVault', () => {
             if (p.checklistId) {
                 const matched = moments.value.find((m) => Number(m.id) === Number(p.checklistId))
                 if (matched) {
-                    const isVid = Boolean(
-                        p.isVideo ||
-                        p.type === 'video' ||
-                        p.mimeType?.startsWith('video/') ||
-                        p.fileName?.endsWith('.mp4') ||
-                        p.fileName?.endsWith('.webm') ||
-                        p.url?.endsWith('.mp4') ||
-                        p.url?.endsWith('.webm'),
-                    )
+                    const isVid = isVideoPhoto(p)
                     const pKey = p.storageKey || p.storage_key || null
                     matched.photoId = p.id
                     matched.storageKey = pKey
                     matched.storage_key = pKey
                     matched.captured = true
-                    matched.image = resolveStorageUrl(p.thumbnailUrl || p.url, pKey)
+                    matched.image = resolveMediaThumbnailUrl(p, isVid)
                     matched.fullImage = resolveStorageUrl(p.fullUrl || p.url, pKey)
                     matched.isVideo = isVid
                     matched.videoUrl = isVid ? resolveStorageUrl(p.fullUrl || p.url, pKey) : null
                     matched.guest = p.uploadedBy || 'You'
+                    matched.guestCode = extractPhotoGuestCode(p)
                     matched.time = p.uploadedAt || p.createdAt
                         ? new Date(p.uploadedAt || p.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
                         : 'Earlier'
@@ -1146,18 +1216,10 @@ export const useEventVaultStore = defineStore('eventVault', () => {
         const quickList = photosList
             .filter((p) => !p.checklistId)
             .map((p) => {
-                const isVid = Boolean(
-                    p.isVideo ||
-                    p.type === 'video' ||
-                    p.mimeType?.startsWith('video/') ||
-                    p.fileName?.endsWith('.mp4') ||
-                    p.fileName?.endsWith('.webm') ||
-                    p.url?.endsWith('.mp4') ||
-                    p.url?.endsWith('.webm'),
-                )
+                const isVid = isVideoPhoto(p)
                 const pKey = p.storageKey || p.storage_key || null
                 const resolvedFull = resolveStorageUrl(p.fullUrl || p.url, pKey)
-                const resolvedThumb = resolveStorageUrl(p.thumbnailUrl || p.url, pKey) || resolvedFull
+                const resolvedThumb = resolveMediaThumbnailUrl(p, isVid) || resolvedFull
                 return {
                     id: p.id,
                     url: isVid ? (resolvedThumb || resolvedFull) : (resolvedFull || resolvedThumb),
@@ -1172,14 +1234,15 @@ export const useEventVaultStore = defineStore('eventVault', () => {
                         ? new Date(p.uploadedAt || p.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
                         : 'Earlier',
                     guest: p.uploadedBy || 'You',
+                    guestCode: extractPhotoGuestCode(p),
                     likes: p.likesCount || p.likes || 0,
                     isLiked: Boolean(p.isLiked),
                     isNew: false,
                 }
             })
 
-        const existingQuickIds = new Set(uploadedQuickPhotos.value.map((q) => q.id))
-        const newQuickOnes = quickList.filter((q) => !existingQuickIds.has(q.id))
+        const existingQuickIds = new Set(uploadedQuickPhotos.value.map((q) => String(q.id)))
+        const newQuickOnes = quickList.filter((q) => !existingQuickIds.has(String(q.id)))
         uploadedQuickPhotos.value.push(...newQuickOnes)
     }
 
@@ -1226,9 +1289,15 @@ export const useEventVaultStore = defineStore('eventVault', () => {
             const mapped = photosList.map((p) => mapPhotoToMediaItem(p, dynamicChecklist.value))
 
             if (append) {
-                const existingIds = new Set(mediaItems.value.map((m) => m.id))
-                const newOnes = mapped.filter((m) => !existingIds.has(m.id))
+                const existingIds = new Set(mediaItems.value.map((m) => String(m.id)))
+                const newOnes = mapped.filter((m) => !existingIds.has(String(m.id)))
                 mediaItems.value.push(...newOnes)
+                mediaItems.value.sort((a, b) => {
+                    const ta = a.createdAt ? new Date(a.createdAt).getTime() : 0
+                    const tb = b.createdAt ? new Date(b.createdAt).getTime() : 0
+                    if (tb !== ta) return tb - ta
+                    return (Number(b.id) || 0) - (Number(a.id) || 0)
+                })
             } else {
                 mediaItems.value = mapped
             }
@@ -1242,6 +1311,53 @@ export const useEventVaultStore = defineStore('eventVault', () => {
         } finally {
             isLoadingPhotos.value = false
             isLoadingMore.value = false
+        }
+    }
+
+    // Fetch photos for a specific category/checklist so filtered tabs never miss items older than page 1
+    const fetchCategoryPhotos = async (categoryId, { limit = 50, eventId } = {}) => {
+        if (!categoryId || categoryId === 'all' || isDemo.value) return
+        const catKey = String(categoryId)
+        if (!hasMore.value || fetchedCategories.has(catKey)) return
+
+        const targetId = eventId || currentEventId.value
+        if (!targetId || targetId === 'demo-event') return
+
+        fetchedCategories.add(catKey)
+        try {
+            const userIdentifier = getGuestIdentifier(targetId)
+            const headers = {}
+            if (userIdentifier && userIdentifier !== 'guest') {
+                headers['X-Guest-Code'] = userIdentifier
+            }
+
+            const checklistParam = catKey === 'quick-capture' ? 'candid' : catKey
+            const { data } = await axiosInstance.get(`/api/photos/events/${targetId}`, {
+                params: {
+                    page: 1,
+                    limit,
+                    checklistId: checklistParam,
+                    userIdentifier: userIdentifier || undefined,
+                },
+                headers,
+            })
+
+            const photosList = Array.isArray(data) ? data : data?.photos || []
+            const mapped = photosList.map((p) => mapPhotoToMediaItem(p, dynamicChecklist.value))
+            const existingIds = new Set(mediaItems.value.map((m) => String(m.id)))
+            const newOnes = mapped.filter((m) => !existingIds.has(String(m.id)))
+            if (newOnes.length > 0) {
+                mediaItems.value.push(...newOnes)
+                mediaItems.value.sort((a, b) => {
+                    const ta = a.createdAt ? new Date(a.createdAt).getTime() : 0
+                    const tb = b.createdAt ? new Date(b.createdAt).getTime() : 0
+                    if (tb !== ta) return tb - ta
+                    return (Number(b.id) || 0) - (Number(a.id) || 0)
+                })
+            }
+        } catch (err) {
+            fetchedCategories.delete(catKey)
+            console.error('[EventVaultStore] Failed to fetch category photos:', err)
         }
     }
 
@@ -1343,32 +1459,78 @@ export const useEventVaultStore = defineStore('eventVault', () => {
     }
 
     const fetchGuestInitialData = fetchInitialGuestData
-    const fetchInitialDataByGuest = fetchInitialGuestData
 
     const isCurrentGuestPhoto = (photo) => {
         if (!photo) return false
+
+        const rawMyCode =
+            currentGuestCode.value ||
+            getGuestIdentifier(currentEventId.value) ||
+            (typeof localStorage !== 'undefined'
+                ? localStorage.getItem('guestCode') || localStorage.getItem('qrchive_guest_code')
+                : '') ||
+            ''
+        const myCode = String(rawMyCode).trim()
+        const hasRealMyCode = Boolean(myCode && myCode.toLowerCase() !== 'guest')
+
+        const photoGuestCode = extractPhotoGuestCode(photo)
+        // When both guest codes are known, compare strictly by guestCode so users with the same display name never collide
+        if (photoGuestCode && hasRealMyCode) {
+            return String(photoGuestCode) === myCode
+        }
+
+        if (photo.isLocalDemo) return true
+
         const currentName = (typeof localStorage !== 'undefined' ? localStorage.getItem('guestName') : '') || ''
         let storedSessionName = ''
-        let storedSessionCode = ''
         if (typeof localStorage !== 'undefined') {
             try {
-                const ev = JSON.parse(localStorage.getItem('currentEvent') || '{}')
-                storedSessionName = ev?.guestName || ''
-                storedSessionCode = ev?.guestCode || ''
+                const rawSessions = localStorage.getItem('qrchive_event_sessions')
+                if (rawSessions && currentEventId.value) {
+                    const sessions = JSON.parse(rawSessions)
+                    storedSessionName = sessions?.[String(currentEventId.value)]?.guestName || ''
+                }
             } catch { }
+            if (!storedSessionName) {
+                try {
+                    const ev = JSON.parse(localStorage.getItem('currentEvent') || '{}')
+                    storedSessionName = ev?.guestName || ''
+                } catch { }
+            }
         }
-        const myCode = currentGuestCode.value || storedSessionCode || getGuestIdentifier(currentEventId.value) || (typeof localStorage !== 'undefined' ? (localStorage.getItem('guestCode') || localStorage.getItem('qrchive_guest_code')) : '')
 
-        if (photo.guestCode && myCode && String(photo.guestCode) === String(myCode)) return true
-        const uploader = photo.uploadedBy || photo.guest
+        const uploader = String(photo.uploadedBy || photo.guest || '').trim()
         if (uploader === 'You') return true
-        if (currentName && uploader === currentName) return true
-        if (storedSessionName && uploader === storedSessionName) return true
+        if (currentName && uploader && uploader === currentName.trim()) return true
+        if (storedSessionName && uploader && uploader === storedSessionName.trim()) return true
         return false
     }
 
-    // Remove a photo from mediaItems and local store by id
-    const removePhotoById = (photoId) => {
+    // Reset a single checklist moment by its checklistId (ONLY for current guest's own deletion)
+    const resetMomentByChecklistId = (checklistId) => {
+        if (!checklistId || !Array.isArray(moments.value)) return
+        const cidStr = String(checklistId)
+        const foundMoment = moments.value.find((m) => String(m.id) === cidStr)
+        if (foundMoment && foundMoment.captured && !foundMoment.isUploading) {
+            foundMoment.captured = false
+            foundMoment.image = null
+            foundMoment.fullImage = null
+            foundMoment.photoId = null
+            foundMoment.storageKey = null
+            foundMoment.storage_key = null
+            foundMoment.isVideo = false
+            foundMoment.videoUrl = null
+            foundMoment.videoBlob = null
+            foundMoment.likes = 0
+            foundMoment.isLiked = false
+            foundMoment.uploadPercent = 0
+            foundMoment.isUploading = false
+            foundMoment.showSuccessCheck = false
+        }
+    }
+
+    // Remove a photo from mediaItems and local store by photo id
+    const removePhotoById = (photoId, { skipMomentReset = false } = {}) => {
         if (!photoId) return
         const idStr = String(photoId)
 
@@ -1385,14 +1547,13 @@ export const useEventVaultStore = defineStore('eventVault', () => {
             uploadedQuickPhotos.value.splice(quickIdx, 1)
         }
 
-        // Reset checklist moment if this photo was captured for a moment
-        if (Array.isArray(moments.value)) {
-            const foundMoment = moments.value.find((m) =>
-                String(m.photoId) === idStr ||
-                String(m.id) === idStr ||
-                (m.checklistId && String(m.checklistId) === idStr)
+        // Reset checklist moment ONLY if this exact photoId matches the current guest's captured moment
+        // Never match against m.id (checklistId) because another user's deleted/replaced photo or an unrelated photoId would wipe this user's moment
+        if (!skipMomentReset && Array.isArray(moments.value)) {
+            const foundMoment = moments.value.find(
+                (m) => m.photoId !== null && m.photoId !== undefined && String(m.photoId) === idStr
             )
-            if (foundMoment && foundMoment.captured) {
+            if (foundMoment && foundMoment.captured && !foundMoment.isUploading) {
                 foundMoment.captured = false
                 foundMoment.image = null
                 foundMoment.fullImage = null
@@ -1429,7 +1590,7 @@ export const useEventVaultStore = defineStore('eventVault', () => {
                 await deleteDemoQuickPhoto(photoId)
                 removePhotoById(photoId)
                 if (checklistId) {
-                    removePhotoById(checklistId)
+                    resetMomentByChecklistId(checklistId)
                 }
                 if (photoOrItem.id && photoOrItem.id !== photoId) {
                     removePhotoById(photoOrItem.id)
@@ -1451,7 +1612,7 @@ export const useEventVaultStore = defineStore('eventVault', () => {
 
             removePhotoById(photoId)
             if (checklistId) {
-                removePhotoById(checklistId)
+                resetMomentByChecklistId(checklistId)
             }
             if (photoOrItem.id && photoOrItem.id !== photoId) {
                 removePhotoById(photoOrItem.id)
@@ -1461,7 +1622,7 @@ export const useEventVaultStore = defineStore('eventVault', () => {
             console.error('[EventVaultStore] Failed to delete photo:', err)
             removePhotoById(photoId)
             if (checklistId) {
-                removePhotoById(checklistId)
+                resetMomentByChecklistId(checklistId)
             }
             if (photoOrItem.id && photoOrItem.id !== photoId) {
                 removePhotoById(photoOrItem.id)
@@ -1471,29 +1632,26 @@ export const useEventVaultStore = defineStore('eventVault', () => {
     }
 
     // Add newly uploaded photo immediately to store
-    const addUploadedPhoto = (photo, { isChecklist = false, checklistId = null, isReplace = false, replacedPhotoId = null, deletedPhotoIds = [] } = {}) => {
+    const addUploadedPhoto = (photo, { isChecklist = false, checklistId = null, isReplace = false, replacedPhotoId = null, deletedPhotoIds = [], isCurrentUser = false } = {}) => {
         if (!photo) return
 
-        // 1. Remove any explicitly deleted or replaced photos
+        const cId = checklistId || photo.checklistId
+        const isChecklistPhoto = Boolean(isChecklist || cId)
+
+        // 1. Remove any explicitly deleted or replaced photos from feeds (skip wiping moments since we're replacing with the new photo)
         if (Array.isArray(deletedPhotoIds)) {
-            deletedPhotoIds.forEach((id) => removePhotoById(id))
+            deletedPhotoIds.forEach((id) => removePhotoById(id, { skipMomentReset: isChecklistPhoto }))
         }
         if (replacedPhotoId) {
-            removePhotoById(replacedPhotoId)
+            removePhotoById(replacedPhotoId, { skipMomentReset: isChecklistPhoto })
         }
 
-        const isVid = Boolean(
-            photo.isVideo ||
-            photo.type === 'video' ||
-            photo.mimeType?.startsWith('video/') ||
-            photo.fileName?.endsWith('.mp4') ||
-            photo.fileName?.endsWith('.webm') ||
-            photo.url?.endsWith('.mp4') ||
-            photo.url?.endsWith('.webm'),
-        )
+        const isVid = isVideoPhoto(photo)
 
         const mappedMedia = mapPhotoToMediaItem(photo, dynamicChecklist.value)
-        const cId = checklistId || photo.checklistId
+        const incomingIsCurrentGuest = Boolean(isCurrentUser) || isCurrentGuestPhoto(photo)
+        const incomingGuestCode = extractPhotoGuestCode(photo) || mappedMedia.guestCode
+
         if (cId) {
             mappedMedia.checklistId = cId
             const matchedChecklist = dynamicChecklist.value.find((c) => Number(c.id) === Number(cId))
@@ -1502,13 +1660,20 @@ export const useEventVaultStore = defineStore('eventVault', () => {
                 mappedMedia.categoryLabel = matchedChecklist.name
             }
 
-            // If this is a checklist moment, remove any PREVIOUS media item for this same checklist moment by this guest
-            const prevIndex = mediaItems.value.findIndex(
-                (m) =>
-                    String(m.id) !== String(photo.id) &&
-                    Number(m.checklistId) === Number(cId) &&
-                    isCurrentGuestPhoto(m)
-            )
+            // Only remove a PREVIOUS media item for this same checklist moment if it belongs to the SAME uploader
+            // Never remove the current guest's photo when another user uploads to the same checklist moment!
+            const prevIndex = mediaItems.value.findIndex((m) => {
+                if (String(m.id) === String(photo.id)) return false
+                if (Number(m.checklistId) !== Number(cId)) return false
+                if (incomingIsCurrentGuest) {
+                    return isCurrentGuestPhoto(m)
+                }
+                if (incomingGuestCode) {
+                    const existingGuestCode = extractPhotoGuestCode(m)
+                    return Boolean(existingGuestCode && String(existingGuestCode) === String(incomingGuestCode))
+                }
+                return false
+            })
             if (prevIndex !== -1) {
                 mediaItems.value.splice(prevIndex, 1)
                 totalPhotos.value = Math.max(0, totalPhotos.value - 1)
@@ -1532,16 +1697,16 @@ export const useEventVaultStore = defineStore('eventVault', () => {
         }
 
         // If quick capture, prepend or update in uploadedQuickPhotos
-        if (!isChecklist && !checklistId) {
+        if (!isChecklist && !checklistId && !photo.checklistId) {
             const existingIndex = uploadedQuickPhotos.value.findIndex(
                 (q) =>
                     (photo.id && (q.id === photo.id || String(q.id) === String(photo.id))) ||
-                    (photo.fileName && q.fileName && q.fileName === photo.fileName) ||
+                    (incomingIsCurrentGuest && photo.fileName && q.fileName && q.fileName === photo.fileName) ||
                     (photo.url && (q.url === photo.url || q.fullUrl === photo.url || q.dataUrl === photo.url))
             )
             const photoKey = photo.storageKey || photo.storage_key || null
             const resolvedFull = resolveStorageUrl(photo.fullUrl || photo.url, photoKey)
-            const resolvedThumb = resolveStorageUrl(photo.thumbnailUrl || photo.url, photoKey) || resolvedFull
+            const resolvedThumb = resolveMediaThumbnailUrl(photo, isVid) || resolvedFull
             if (existingIndex !== -1) {
                 const existing = uploadedQuickPhotos.value[existingIndex]
                 existing.id = photo.id
@@ -1549,10 +1714,11 @@ export const useEventVaultStore = defineStore('eventVault', () => {
                 existing.url = isVid ? (resolvedThumb || resolvedFull) : (resolvedFull || resolvedThumb)
                 existing.fullUrl = resolvedFull || resolvedThumb
                 if (photo.uploadedBy) existing.guest = photo.uploadedBy
+                if (incomingGuestCode) existing.guestCode = incomingGuestCode
                 if (photo.fileName) existing.fileName = photo.fileName
                 existing.storageKey = photoKey
                 existing.storage_key = photoKey
-            } else if (isCurrentGuestPhoto(photo)) {
+            } else if (incomingIsCurrentGuest) {
                 uploadedQuickPhotos.value.unshift({
                     id: photo.id,
                     url: isVid ? (resolvedThumb || resolvedFull) : (resolvedFull || resolvedThumb),
@@ -1566,6 +1732,7 @@ export const useEventVaultStore = defineStore('eventVault', () => {
                     fileName: photo.fileName || (isVid ? 'Video Clip' : 'Snapshot'),
                     uploadedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
                     guest: photo.uploadedBy || 'You',
+                    guestCode: incomingGuestCode,
                     likes: 0,
                     isLiked: false,
                     isNew: true,
@@ -1573,16 +1740,16 @@ export const useEventVaultStore = defineStore('eventVault', () => {
             }
         }
 
-        // If checklist, update moment
-        if (isChecklist || checklistId) {
+        // If checklist, update moment ONLY for the current guest
+        if (isChecklistPhoto) {
             const foundMoment = moments.value.find((m) => Number(m.id) === Number(cId))
-            if (foundMoment && isCurrentGuestPhoto(photo)) {
+            if (foundMoment && incomingIsCurrentGuest) {
                 const photoKey = photo.storageKey || photo.storage_key || null
-                const resolvedThumb = resolveStorageUrl(photo.thumbnailUrl || photo.url, photoKey)
+                const resolvedThumb = resolveMediaThumbnailUrl(photo, isVid)
                 const resolvedFull = resolveStorageUrl(photo.fullUrl || photo.url, photoKey)
                 foundMoment.photoId = photo.id
                 foundMoment.captured = true
-                foundMoment.image = resolvedThumb
+                foundMoment.image = resolvedThumb || resolvedFull
                 foundMoment.fullImage = resolvedFull
                 foundMoment.storageKey = photoKey
                 foundMoment.storage_key = photoKey
@@ -1590,6 +1757,10 @@ export const useEventVaultStore = defineStore('eventVault', () => {
                 foundMoment.videoUrl = photo.videoUrl || (isVid ? resolvedFull : null)
                 foundMoment.videoBlob = photo.videoBlob || photo.blob || null
                 foundMoment.guest = photo.uploadedBy || 'You'
+                foundMoment.guestCode = incomingGuestCode
+                if (photo.width) foundMoment.width = photo.width
+                if (photo.height) foundMoment.height = photo.height
+                if (photo.orientation) foundMoment.orientation = photo.orientation
             }
         }
     }
@@ -1686,8 +1857,8 @@ export const useEventVaultStore = defineStore('eventVault', () => {
             }
         }
 
-        // Sync in moments
-        const inMoment = moments.value.find((m) => m.id === photoId || m.photoId === photoId)
+        // Sync in moments (match strictly by photoId so a photo's id never collides with a checklist id)
+        const inMoment = moments.value.find((m) => m.photoId !== null && m.photoId !== undefined && String(m.photoId) === String(photoId))
         if (inMoment) {
             inMoment.likes = likes
             inMoment.likesCount = likes
@@ -1710,12 +1881,8 @@ export const useEventVaultStore = defineStore('eventVault', () => {
                 })
             } else if ((message.type === 'photo_deleted' || message.type === 'delete_photo') && message.data) {
                 const pid = message.data.photoId || message.data.id
-                const cid = message.data.checklistId
                 if (pid) {
                     removePhotoById(pid)
-                }
-                if (cid) {
-                    removePhotoById(cid)
                 }
             } else if (message.type === 'photo_liked' && message.data) {
                 const { photoId, likesCount, userIdentifier: likerIdentifier } = message.data
@@ -1838,14 +2005,15 @@ export const useEventVaultStore = defineStore('eventVault', () => {
         updateDemoGalleryCount,
         fetchDemoPhotos,
         fetchPhotos,
+        fetchCategoryPhotos,
         loadMorePhotos,
         fetchInitialData,
         fetchGuestPhotos,
         fetchInitialGuestData,
         fetchGuestInitialData,
-        fetchInitialDataByGuest,
         addUploadedPhoto,
         removePhotoById,
+        resetMomentByChecklistId,
         deletePhoto,
         toggleLike,
         syncLikeState,

@@ -1,5 +1,5 @@
 <script setup>
-import { isVideoFile, getImageDataUrl, getVideoDetails } from '@/utils/media'
+import { isVideoFile, getImageDataUrl, getVideoDetails, requestDeviceOrientationPermission } from '@/utils/media'
 
 const props = defineProps({
     eventDetails: {
@@ -89,12 +89,34 @@ const handleButtonClick = () => {
 
 const handleOpenCamera = () => {
     if (props.quickPhotosLeft <= 0 && !props.isUnlimited) return
+    requestDeviceOrientationPermission()
     emit('open-camera', {
         id: 'quick',
         number: '⚡',
         title: 'Quick Snapshot',
         description: 'Instant candid capture saved to vault',
     })
+}
+
+const photoOrientations = reactive({})
+
+const handleMediaLoad = (photo, event) => {
+    const el = event?.target
+    if (!photo || !el) return
+    const w = el.naturalWidth || el.videoWidth || 0
+    const h = el.naturalHeight || el.videoHeight || 0
+    if (w > 0 && h > 0) {
+        photoOrientations[String(photo.id || photo.url)] = w > h * 1.1 ? 'landscape' : 'portrait'
+    }
+}
+
+const isLandscapePhoto = (photo) => {
+    if (!photo) return false
+    const key = String(photo.id || photo.url)
+    if (photoOrientations[key]) return photoOrientations[key] === 'landscape'
+    if (photo.orientation) return photo.orientation === 'landscape'
+    if (photo.width && photo.height) return photo.width > photo.height * 1.1
+    return false
 }
 
 const handleGalleryFilesSelected = async (event) => {
@@ -167,10 +189,18 @@ const handleGalleryFilesSelected = async (event) => {
 const handlePhotoClick = (index) => {
     emit('open-lightbox', index)
 }
+const failedQuickThumbs = reactive({})
+
 const isVideoUrl = (url) => {
     if (!url || typeof url !== 'string') return false
-    const cleanUrl = url.split('?')[0].toLowerCase()
-    return cleanUrl.endsWith('.mp4') || cleanUrl.endsWith('.webm') || cleanUrl.endsWith('.mov') || cleanUrl.includes('/video/')
+    const cleanUrl = url.split('?')[0].split('#')[0].toLowerCase()
+    return /\.(mp4|webm|mov|m4v|3gp|mkv|avi)$/i.test(cleanUrl) || cleanUrl.includes('/video/')
+}
+
+const getQuickVideoSrc = (photo) => {
+    const raw = photo.videoUrl || photo.fullUrl || photo.url || ''
+    if (!raw) return ''
+    return raw.includes('#') ? raw : `${raw}#t=0.1`
 }
 
 const getPhotoThumbnail = (photo) => {
@@ -240,6 +270,10 @@ const handleImageError = (photo, event) => {
         event.target.src = photo.fullUrl
         return
     }
+
+    if (photo.isVideo || isVideoUrl(photo.videoUrl) || isVideoUrl(photo.fullUrl) || isVideoUrl(photo.url)) {
+        failedQuickThumbs[String(photo.id || photo.url)] = true
+    }
 }
 const successResetDemo = () => {
     resetSuccess.value = true
@@ -303,20 +337,25 @@ defineExpose({
                             'is-newly-added': photo.isNew,
                             'is-uploading': photo.isUploading,
                             'is-success': photo.showSuccessCheck,
+                            'is-landscape': isLandscapePhoto(photo),
                         }" :style="{
                             '--count': `${photo.uploadPercent || 0}%`,
                             '--upload-pct': `${photo.uploadPercent || 0}%`,
                         }" @click="!photo.isUploading && handlePhotoClick(index)">
                         <div class="quick-uploaded-inner">
-                            <!-- Fallback video frame if video has no image thumbnail -->
-                            <video v-if="photo.isVideo && isVideoUrl(getPhotoThumbnail(photo))"
-                                class="quick-uploaded-img" :src="photo.videoUrl || photo.fullUrl || photo.url" muted
-                                playsinline preload="metadata">
+                            <!-- Fallback video frame if video has no image thumbnail or _thumb.jpg failed -->
+                            <video
+                                v-if="(photo.isVideo || isVideoUrl(photo.fullUrl) || isVideoUrl(photo.url)) && (isVideoUrl(getPhotoThumbnail(photo)) || failedQuickThumbs[String(photo.id || photo.url)])"
+                                class="quick-uploaded-img" muted playsinline preload="metadata"
+                                @loadedmetadata="handleMediaLoad(photo, $event)">
+                                <source :src="getQuickVideoSrc(photo)" type="video/mp4" />
+                                <source :src="getQuickVideoSrc(photo)" type="video/quicktime" />
+                                <source :src="getQuickVideoSrc(photo)" />
                             </video>
 
                             <!-- Media Image Thumbnail -->
                             <img v-else :src="getPhotoThumbnail(photo)" alt="Uploaded moment" class="quick-uploaded-img"
-                                @error="handleImageError(photo, $event)" />
+                                @load="handleMediaLoad(photo, $event)" @error="handleImageError(photo, $event)" />
 
                             <!-- Video Play Badge if Video -->
                             <div v-if="photo.isVideo && !photo.isUploading && !photo.showSuccessCheck"

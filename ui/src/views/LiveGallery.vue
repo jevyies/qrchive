@@ -1,7 +1,8 @@
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { useRoute } from 'vue-router'
 import { useIntersectionObserver } from '@vueuse/core'
-import { useEventVaultStore, extractPhotoCategoryKey } from '@/stores/eventVault'
+import { useEventVaultStore, extractPhotoCategoryKey, isVideoUrl } from '@/stores/eventVault'
 
 const props = defineProps({
     eventDetails: {
@@ -16,6 +17,7 @@ const props = defineProps({
 
 const emit = defineEmits(['open-lightbox'])
 
+const route = useRoute()
 const eventVaultStore = useEventVaultStore()
 
 // State from centralized store
@@ -68,6 +70,69 @@ const filteredMedia = computed(() => {
     }
     return list
 })
+
+const failedThumbIds = reactive({})
+const failedVideoIds = reactive({})
+
+const isItemVideo = (item) => {
+    if (!item) return false
+    return Boolean(
+        item.type === 'video' ||
+        item.isVideo ||
+        isVideoUrl(item.videoUrl) ||
+        isVideoUrl(item.fullUrl) ||
+        isVideoUrl(item.url)
+    )
+}
+
+const shouldUseVideoPreview = (item) => {
+    if (!isItemVideo(item)) return false
+    if (failedVideoIds[String(item.id)]) return false
+    return !item.thumbnailUrl || isVideoUrl(item.thumbnailUrl) || Boolean(failedThumbIds[String(item.id)])
+}
+
+const getVideoPreviewSrc = (item) => {
+    const raw = item.videoUrl || item.fullUrl || item.url || ''
+    if (!raw) return ''
+    return raw.includes('#') ? raw : `${raw}#t=0.1`
+}
+
+const getVideoPreviewSources = (item) => {
+    const src = getVideoPreviewSrc(item)
+    if (!src) return []
+    const lower = src.split('#')[0].split('?')[0].toLowerCase()
+    if (lower.endsWith('.mov')) {
+        return [
+            { src, type: 'video/mp4' },
+            { src, type: 'video/quicktime' },
+            { src },
+        ]
+    }
+    if (lower.endsWith('.webm')) {
+        return [
+            { src, type: 'video/webm' },
+            { src },
+        ]
+    }
+    return [
+        { src, type: 'video/mp4' },
+        { src },
+    ]
+}
+
+const handleCardImageError = (item, e) => {
+    if (isItemVideo(item)) {
+        failedThumbIds[String(item.id)] = true
+        return
+    }
+    if (item.fullUrl && !isVideoUrl(item.fullUrl) && e.target.src !== item.fullUrl) {
+        e.target.src = item.fullUrl
+    }
+}
+
+const handleCardVideoError = (item) => {
+    failedVideoIds[String(item.id)] = true
+}
 
 const toggleSort = () => {
     sortBy.value = sortBy.value === 'recent' ? 'loved' : 'recent'
@@ -122,11 +187,20 @@ const handleWindowScroll = () => {
     }
 }
 
-onMounted(() => {
-    const eventId = props.eventDetails?.token || props.eventDetails?.id || route.params?.id || 'demo-event'
+watch(selectedCategory, (cat) => {
+    if (!props.isDemo && cat && cat !== 'all') {
+        eventVaultStore.fetchCategoryPhotos(cat)
+    }
+})
+
+onMounted(async () => {
+    const eventId = route.params?.id || props.eventDetails?.token || props.eventDetails?.id || 'demo-event'
 
     // Initialize or load event data via centralized store
-    eventVaultStore.fetchInitialData(eventId)
+    await eventVaultStore.fetchInitialData(eventId)
+    if (!props.isDemo && selectedCategory.value && selectedCategory.value !== 'all') {
+        eventVaultStore.fetchCategoryPhotos(selectedCategory.value)
+    }
 
     if (typeof window !== 'undefined') {
         window.addEventListener('scroll', handleWindowScroll, { passive: true })
@@ -166,23 +240,30 @@ onBeforeUnmount(() => {
         <section class="vault-feed-section">
             <div v-if="filteredMedia.length > 0" class="vault-grid">
                 <div v-for="item in filteredMedia" :key="item.id" class="vault-card" @click="openLightbox(item)">
-                    <!-- Fallback video frame if video has no image thumbnail or thumbnail is a video URL -->
-                    <video
-                        v-if="item.type === 'video' && (!item.thumbnailUrl || item.thumbnailUrl.endsWith('.mp4') || item.thumbnailUrl.endsWith('.webm'))"
-                        class="vault-card__image vault-card__video-preview" :src="item.videoUrl || item.fullUrl" muted
-                        playsinline preload="metadata">
+                    <!-- Fallback placeholder when video thumbnail & inline video decode are both unsupported (e.g. HEVC .mov) -->
+                    <div v-if="isItemVideo(item) && failedVideoIds[String(item.id)]"
+                        class="vault-card__video-fallback">
+                        <JIcon name="player-play" size="34" />
+                    </div>
+
+                    <!-- Video frame preview when thumbnail is missing, is a video URL, or _thumb.jpg failed to load -->
+                    <video v-else-if="shouldUseVideoPreview(item)" :key="`vid-${item.id}`"
+                        class="vault-card__image vault-card__video-preview" muted playsinline preload="metadata"
+                        @error="handleCardVideoError(item)">
+                        <source v-for="(s, sIdx) in getVideoPreviewSources(item)" :key="sIdx" :src="s.src"
+                            :type="s.type"
+                            @error="sIdx === getVideoPreviewSources(item).length - 1 && handleCardVideoError(item)" />
                     </video>
 
                     <!-- Media Image Thumbnail (100% full bleed, zero padding) -->
                     <img v-else :alt="item.title" class="vault-card__image" loading="lazy"
-                        :src="item.thumbnailUrl || item.url"
-                        @error="(e) => { if (item.fullUrl && !item.fullUrl.endsWith('.mp4') && e.target.src !== item.fullUrl) e.target.src = item.fullUrl }">
+                        :src="item.thumbnailUrl || item.url" @error="handleCardImageError(item, $event)">
 
                     <!-- Gradient Scrim -->
                     <div class="vault-card__scrim"></div>
 
                     <!-- Video Duration / Play Badge -->
-                    <div v-if="item.type === 'video'" class="vault-card__video-badge">
+                    <div v-if="isItemVideo(item)" class="vault-card__video-badge">
                         <JIcon name="player-play" />
                     </div>
 
@@ -226,5 +307,15 @@ onBeforeUnmount(() => {
     margin-left: auto;
     margin-right: auto;
     padding-bottom: 5.5rem;
+}
+
+.vault-card__video-fallback {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: linear-gradient(145deg, #27221f 0%, #171412 100%);
+    color: rgba(255, 222, 165, 0.9);
 }
 </style>

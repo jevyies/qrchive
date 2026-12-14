@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { downloadMediaFile } from '@/utils/media'
+import { isVideoUrl } from '@/stores/eventVault'
 
 const props = defineProps({
     isOpen: {
@@ -127,9 +128,16 @@ const activeImageSrc = computed(() => {
 
 const isActiveVideo = computed(() => {
     if (!activeLightbox.value) return false
-    if (activeLightbox.value.isVideo) return true
-    const src = String(activeLightbox.value.url || activeLightbox.value.fullUrl || activeImageSrc.value || '').toLowerCase()
-    return src.endsWith('.mp4') || src.endsWith('.webm') || (src.startsWith('blob:') && String(activeLightbox.value.mimeType || '').startsWith('video/'))
+    if (activeLightbox.value.isVideo || activeLightbox.value.type === 'video') return true
+    const candidates = [
+        activeLightbox.value.videoUrl,
+        activeLightbox.value.fullUrl,
+        activeLightbox.value.url,
+        activeLightbox.value.fileName,
+        activeImageSrc.value,
+    ]
+    if (candidates.some((c) => isVideoUrl(c))) return true
+    return String(activeLightbox.value.mimeType || '').toLowerCase().startsWith('video/')
 })
 
 const activeVideoSrc = computed(() => {
@@ -137,9 +145,43 @@ const activeVideoSrc = computed(() => {
     return activeLightbox.value.videoUrl || activeLightbox.value.fullUrl || activeLightbox.value.url || activeImageSrc.value
 })
 
+const activeVideoSources = computed(() => {
+    const src = activeVideoSrc.value
+    if (!src) return []
+    const cleanLower = src.split('#')[0].split('?')[0].toLowerCase()
+    if (cleanLower.endsWith('.mov')) {
+        return [
+            { src, type: 'video/mp4' },
+            { src, type: 'video/quicktime' },
+            { src },
+        ]
+    }
+    if (cleanLower.endsWith('.webm')) {
+        return [
+            { src, type: 'video/webm' },
+            { src },
+        ]
+    }
+    return [
+        { src, type: 'video/mp4' },
+        { src },
+    ]
+})
+
+const activeVideoPoster = computed(() => {
+    if (!activeLightbox.value) return ''
+    const thumb = activeLightbox.value.thumbnailUrl || activeLightbox.value.image || ''
+    return thumb && !isVideoUrl(thumb) ? thumb : ''
+})
+
 const activeFallbackSrc = computed(() => {
     if (!activeLightbox.value) return ''
-    return activeLightbox.value.url || activeLightbox.value.thumbnailUrl || activeLightbox.value.image || ''
+    const candidates = [
+        activeLightbox.value.thumbnailUrl,
+        activeLightbox.value.image,
+        activeLightbox.value.url,
+    ]
+    return candidates.find((c) => c && !isVideoUrl(c)) || ''
 })
 
 const activeLikes = computed(() => {
@@ -203,10 +245,12 @@ const onImageError = (e) => {
 }
 
 const videoHasError = ref(false)
+const fallbackThumbFailed = ref(false)
 watch(
     () => activeLightbox.value?.id,
     () => {
         videoHasError.value = false
+        fallbackThumbFailed.value = false
     },
 )
 
@@ -397,10 +441,26 @@ onBeforeUnmount(() => {
                     transform: `translateX(${dragOffset}px)`,
                     opacity: `${1 - Math.abs(dragOffset) / 300}`,
                 }">
-                    <video v-if="isActiveVideo && !videoHasError" controls autoplay playsinline
-                        class="vault-lightbox__media" :src="activeVideoSrc" @error="onVideoError"></video>
-                    <img v-else-if="isActiveVideo && videoHasError" :alt="activeTitle" class="vault-lightbox__media"
-                        :src="activeFallbackSrc || activeImageSrc">
+                    <video v-if="isActiveVideo && !videoHasError" :key="activeVideoSrc" controls autoplay playsinline
+                        preload="auto" :poster="activeVideoPoster || undefined" class="vault-lightbox__media"
+                        @error="onVideoError">
+                        <source v-for="(s, sIdx) in activeVideoSources" :key="sIdx" :src="s.src" :type="s.type"
+                            @error="sIdx === activeVideoSources.length - 1 && onVideoError($event)" />
+                    </video>
+                    <div v-else-if="isActiveVideo && videoHasError" class="vault-lightbox__video-unsupported">
+                        <img v-if="activeFallbackSrc && !fallbackThumbFailed" :alt="activeTitle"
+                            class="vault-lightbox__media vault-lightbox__video-fallback-img" :src="activeFallbackSrc"
+                            @error="fallbackThumbFailed = true">
+                        <div class="vault-lightbox__video-unsupported-card">
+                            <span class="material-symbols-outlined">videocam_off</span>
+                            <p>This video format cannot be played directly in this browser.</p>
+                            <button type="button" class="vault-lightbox__video-fallback-btn" :disabled="isDownloading"
+                                @click.stop="handleDownload">
+                                <span class="material-symbols-outlined">download</span>
+                                <span>{{ isDownloading ? 'Downloading...' : 'Download Video' }}</span>
+                            </button>
+                        </div>
+                    </div>
                     <img v-else :alt="activeTitle" class="vault-lightbox__media" :src="activeImageSrc"
                         @error="onImageError">
                 </div>
@@ -430,3 +490,56 @@ onBeforeUnmount(() => {
         </div>
     </teleport>
 </template>
+
+<style scoped>
+.vault-lightbox__video-unsupported {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 1rem;
+    max-width: 100%;
+    max-height: 70vh;
+}
+
+.vault-lightbox__video-fallback-img {
+    max-height: 50vh;
+    opacity: 0.45;
+}
+
+.vault-lightbox__video-unsupported-card {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.75rem;
+    padding: 1.5rem 1.75rem;
+    border-radius: 1rem;
+    background: rgba(31, 27, 24, 0.9);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #fff8f5;
+    text-align: center;
+    max-width: 20rem;
+}
+
+.vault-lightbox__video-unsupported-card p {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: rgba(255, 248, 245, 0.82);
+}
+
+.vault-lightbox__video-fallback-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.55rem 1.1rem;
+    border-radius: 9999px;
+    border: none;
+    background: #c5a059;
+    color: #261900;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+}
+</style>

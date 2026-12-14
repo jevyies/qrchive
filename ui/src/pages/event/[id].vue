@@ -6,7 +6,7 @@ import { axiosInstance } from '@/plugins/axios'
 import { getDeviceSerial, getDeviceName, saveStoredEventSession, getStoredEventSession } from '@/utils/device';
 import { saveDemoQuickPhoto, saveDemoChecklistMoment, getDemoPhotosCount, clearDemoData } from '@/utils/demoDb'
 import { isVideoFile, getImageDataUrl, getVideoDetails } from '@/utils/media'
-import { useEventVaultStore, resolveStorageUrl } from '@/stores/eventVault'
+import { useEventVaultStore, resolveStorageUrl, resolveMediaThumbnailUrl } from '@/stores/eventVault'
 import EventTemplate from '@/views/EventTemplate.vue';
 import BaseError from '@/views/BaseError.vue'
 import LoadingEvent from '@/views/LoadingEvent.vue'
@@ -131,12 +131,12 @@ const getEventData = async (eventToken) => {
             notFound.value = true;
             return;
         }
-        if (response.eventDate && toDateOnly(response.eventDate) > toDateOnly(new Date())) {
+        if (response.eventDate && diffInDays(response.eventDate) > 0) {
             daysToGo.value = diffInDays(response.eventDate)
             hasNotStartedYet.value = true;
             return;
         }
-        if (response.photoExpiry && toDateOnly(response.photoExpiry) < toDateOnly(new Date())) {
+        if (response.photoExpiry && diffInDays(response.photoExpiry) < 0) {
             notFound.value = true;
             return;
         }
@@ -294,7 +294,7 @@ const getBlobFromCapturedPhoto = async (capturedUrl) => {
         canvas.toBlob((blob) => resolve(blob), 'image/jpeg', 0.9)
     })
 }
-const handleCameraCapture = async ({ dataUrl, blob, moment, type, isVideo, videoUrl, duration, fileName, mimeType }) => {
+const handleCameraCapture = async ({ dataUrl, blob, moment, type, isVideo, videoUrl, duration, fileName, mimeType, width, height, orientation }) => {
     const isVid = Boolean(isVideo || type === 'video')
     let finalBlob = blob
     if (!finalBlob && !isVid) {
@@ -323,6 +323,9 @@ const handleCameraCapture = async ({ dataUrl, blob, moment, type, isVideo, video
             fileName: fileName || `${guestCode}_${Date.now()}.${defaultExt}`,
             mimeType: mimeType || (isVid ? 'video/mp4' : 'image/jpeg'),
             duration: duration || null,
+            width: width || null,
+            height: height || null,
+            orientation: orientation || (width && height ? (width > height ? 'landscape' : 'portrait') : null),
             uploadedAt: 'Uploading...',
             guest: guestName || 'You',
             likes: 0,
@@ -345,12 +348,18 @@ const handleCameraCapture = async ({ dataUrl, blob, moment, type, isVideo, video
             found.isVideo = isVid
             found.videoUrl = videoUrl || null
             found.videoBlob = isVid ? finalBlob : null
+            found.width = width || null
+            found.height = height || null
+            found.orientation = orientation || (width && height ? (width > height ? 'landscape' : 'portrait') : null)
             galleryPhotos.value = [dataUrl]
             uploadChecklistPhoto(found, finalBlob, dataUrl, {
                 isVideo: isVid,
                 videoUrl: videoUrl,
                 fileName: fileName,
                 mimeType: mimeType,
+                width: width || null,
+                height: height || null,
+                orientation: found.orientation,
                 isReplace: isReplace,
                 oldPhotoId: oldPhotoId,
             })
@@ -452,7 +461,7 @@ const performQuickUpload = async (photoItem) => {
         await updateDemoGalleryCount()
 
         photoItem.id = savedPhoto.id
-        eventVaultStore.addUploadedPhoto(savedPhoto, { isChecklist: false })
+        eventVaultStore.addUploadedPhoto(savedPhoto, { isChecklist: false, isCurrentUser: true })
 
         photoItem.uploadedAt = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
         photoItem.showSuccessCheck = true
@@ -514,19 +523,27 @@ const performQuickUpload = async (photoItem) => {
 
         const uploadedPhoto = response.data?.photo
         if (uploadedPhoto) {
-            photoItem.id = uploadedPhoto.id
-            photoItem.storageKey = uploadedPhoto.storageKey || uploadedPhoto.storage_key || null
-            photoItem.storage_key = uploadedPhoto.storageKey || uploadedPhoto.storage_key || null
+            const photoWithGuest = {
+                ...uploadedPhoto,
+                guestCode: uploadedPhoto.guestCode || guestCode,
+                width: uploadedPhoto.width || photoItem.width || null,
+                height: uploadedPhoto.height || photoItem.height || null,
+                orientation: uploadedPhoto.orientation || photoItem.orientation || null,
+            }
+            photoItem.id = photoWithGuest.id
+            photoItem.storageKey = photoWithGuest.storageKey || photoWithGuest.storage_key || null
+            photoItem.storage_key = photoWithGuest.storageKey || photoWithGuest.storage_key || null
             const photoKey = photoItem.storageKey
-            const fullUrl = resolveStorageUrl(uploadedPhoto.fullUrl || uploadedPhoto.url, photoKey)
-            const thumbUrl = resolveStorageUrl(uploadedPhoto.thumbnailUrl || uploadedPhoto.url, photoKey) || fullUrl
+            const fullUrl = resolveStorageUrl(photoWithGuest.fullUrl || photoWithGuest.url, photoKey)
+            const thumbUrl = resolveMediaThumbnailUrl(photoWithGuest, photoItem.isVideo) || fullUrl
             photoItem.fullUrl = fullUrl
             photoItem.thumbnailUrl = thumbUrl || fullUrl
             photoItem.url = photoItem.isVideo ? (thumbUrl || fullUrl) : (fullUrl || thumbUrl)
-            photoItem.videoUrl = uploadedPhoto.url || photoItem.videoUrl
-            photoItem.fileName = uploadedPhoto.fileName || fileName
-            photoItem.guest = uploadedPhoto.uploadedBy || guestName
-            eventVaultStore.addUploadedPhoto(uploadedPhoto, { isChecklist: false })
+            photoItem.videoUrl = photoWithGuest.url || photoItem.videoUrl
+            photoItem.fileName = photoWithGuest.fileName || fileName
+            photoItem.guest = photoWithGuest.uploadedBy || guestName
+            photoItem.guestCode = photoWithGuest.guestCode
+            eventVaultStore.addUploadedPhoto(photoWithGuest, { isChecklist: false, isCurrentUser: true })
         }
         photoItem.uploadedAt = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
         photoItem.showSuccessCheck = true
@@ -554,6 +571,21 @@ const uploadChecklistPhoto = async (momentItem, fileOrBlob, localPreviewUrl, ext
     const oldPhotoId = extra.oldPhotoId || momentItem.photoId || null
 
     const found = moments.value.find((m) => Number(m.id) === Number(checkListId))
+    const prevMomentState = found
+        ? {
+            captured: found.captured,
+            image: found.image,
+            fullImage: found.fullImage,
+            photoId: found.photoId,
+            storageKey: found.storageKey,
+            storage_key: found.storage_key,
+            isVideo: found.isVideo,
+            videoUrl: found.videoUrl,
+            videoBlob: found.videoBlob,
+            guest: found.guest,
+            guestCode: found.guestCode,
+        }
+        : null
     let progressTimer = null
     let currentPct = 8
 
@@ -637,6 +669,7 @@ const uploadChecklistPhoto = async (momentItem, fileOrBlob, localPreviewUrl, ext
                 checklistId: checkListId,
                 isReplace: isReplace,
                 replacedPhotoId: oldPhotoId || demoItemId,
+                isCurrentUser: true,
             })
 
             await updateDemoGalleryCount()
@@ -669,8 +702,9 @@ const uploadChecklistPhoto = async (momentItem, fileOrBlob, localPreviewUrl, ext
             ? 'Mobile Device'
             : 'Desktop Browser',
     )
-    if (isVideo && (extra.dataUrl || localPreviewUrl)) {
-        formData.append('thumbnailBase64', extra.dataUrl || localPreviewUrl)
+    const candidateThumb = extra.dataUrl || localPreviewUrl
+    if (isVideo && typeof candidateThumb === 'string' && candidateThumb.startsWith('data:image/')) {
+        formData.append('thumbnailBase64', candidateThumb)
     }
     formData.append('file', blob, fileName)
 
@@ -702,14 +736,24 @@ const uploadChecklistPhoto = async (momentItem, fileOrBlob, localPreviewUrl, ext
         const uploadedPhoto = response.data?.photo
         const replacedPhotoId = response.data?.replacedPhotoId || oldPhotoId || null
         const deletedPhotoIds = response.data?.deletedPhotoIds || []
+        const photoWithGuest = uploadedPhoto
+            ? {
+                ...uploadedPhoto,
+                guestCode: uploadedPhoto.guestCode || guestCode,
+                width: uploadedPhoto.width || extra.width || found?.width || null,
+                height: uploadedPhoto.height || extra.height || found?.height || null,
+                orientation: uploadedPhoto.orientation || extra.orientation || found?.orientation || null,
+            }
+            : null
 
-        if (uploadedPhoto) {
-            eventVaultStore.addUploadedPhoto(uploadedPhoto, {
+        if (photoWithGuest) {
+            eventVaultStore.addUploadedPhoto(photoWithGuest, {
                 isChecklist: true,
                 checklistId: checkListId,
                 isReplace: isReplace,
                 replacedPhotoId: replacedPhotoId,
                 deletedPhotoIds: deletedPhotoIds,
+                isCurrentUser: true,
             })
         }
         if (found) {
@@ -719,15 +763,17 @@ const uploadChecklistPhoto = async (momentItem, fileOrBlob, localPreviewUrl, ext
                 await new Promise((r) => setTimeout(r, 35))
             }
 
-            if (uploadedPhoto?.url || uploadedPhoto?.thumbnailUrl) {
-                found.photoId = uploadedPhoto.id
-                found.storageKey = uploadedPhoto.storageKey || uploadedPhoto.storage_key || null
-                found.storage_key = uploadedPhoto.storageKey || uploadedPhoto.storage_key || null
-                found.image = uploadedPhoto.thumbnailUrl || (isVideo ? localPreviewUrl : uploadedPhoto.url)
-                found.fullImage = uploadedPhoto.fullUrl || uploadedPhoto.url
-                found.videoUrl = uploadedPhoto.url
+            if (photoWithGuest?.url || photoWithGuest?.thumbnailUrl) {
+                found.captured = true
+                found.photoId = photoWithGuest.id
+                found.storageKey = photoWithGuest.storageKey || photoWithGuest.storage_key || null
+                found.storage_key = photoWithGuest.storageKey || photoWithGuest.storage_key || null
+                found.image = resolveMediaThumbnailUrl(photoWithGuest, isVideo) || (isVideo ? localPreviewUrl : photoWithGuest.url)
+                found.fullImage = photoWithGuest.fullUrl || photoWithGuest.url
+                found.videoUrl = photoWithGuest.url
                 found.isVideo = isVideo
-                found.guest = uploadedPhoto.uploadedBy || 'You'
+                found.guest = photoWithGuest.uploadedBy || 'You'
+                found.guestCode = photoWithGuest.guestCode
             }
 
             found.showSuccessCheck = true
@@ -741,6 +787,19 @@ const uploadChecklistPhoto = async (momentItem, fileOrBlob, localPreviewUrl, ext
         if (progressTimer) clearInterval(progressTimer)
         console.error('[Vault] Failed to upload checklist photo to R2:', err)
         if (found) {
+            if (prevMomentState) {
+                found.captured = prevMomentState.captured
+                found.image = prevMomentState.image
+                found.fullImage = prevMomentState.fullImage
+                found.photoId = prevMomentState.photoId
+                found.storageKey = prevMomentState.storageKey
+                found.storage_key = prevMomentState.storage_key
+                found.isVideo = prevMomentState.isVideo
+                found.videoUrl = prevMomentState.videoUrl
+                found.videoBlob = prevMomentState.videoBlob
+                found.guest = prevMomentState.guest
+                found.guestCode = prevMomentState.guestCode
+            }
             found.isUploading = false
             found.showSuccessCheck = false
             found.uploadPercent = 0
@@ -812,9 +871,9 @@ const openMomentLightbox = (moment) => {
     lightboxIndex.value = idx >= 0 ? idx : 0
     isLightboxOpen.value = true
 }
-const openGalleryLightbox = ({ items, index, isLightboxDownloadable }) => {
+const openGalleryLightbox = ({ items, index, isLightboxDownloadable: downloadable = false }) => {
     isLightboxDeletable.value = false
-    isLightboxDownloadable.value = isLightboxDownloadable;
+    isLightboxDownloadable.value = Boolean(downloadable)
     lightboxItems.value = items
     lightboxIndex.value = index
     isLightboxOpen.value = true
@@ -1001,6 +1060,7 @@ onMounted(async () => {
         eventDetails.value = storedSessions;
         if (eventDetails.value.photoExpiry && toDateOnly(eventDetails.value.photoExpiry) < toDateOnly(new Date())) {
             notFound.value = true;
+            loading.value = false;
             return;
         }
         await eventVaultStore.fetchInitialGuestData(route.params.id, storedSessions.guestCode)
@@ -1029,7 +1089,7 @@ onMounted(async () => {
             <BaseError type="notstarted" v-else-if="hasNotStartedYet" :days="daysToGo" @homepage="goToHomePage" />
             <BaseError type="error" v-else-if="eventError" @homepage="goToHomePage" />
             <template v-else>
-                <EventTemplate :hasGuestAuth="hasGuestAuth" :alreadyLoaded="alreadyLoaded" :eventDetails="eventDetails"
+                <EventTemplate ref="eventBoardRef" :hasGuestAuth="hasGuestAuth" :alreadyLoaded="alreadyLoaded" :eventDetails="eventDetails"
                     :bannerImage="bannerImage" :isPressed="isPressed" v-model:captureMode="captureMode" :isDemo="isDemo"
                     :isUnlimited="isUnlimited" :uploadedQuickPhotos="uploadedQuickPhotos" :moments="moments"
                     :capturedCount="capturedCount" :quickPhotosLeft="quickPhotosLeft" :totalCount="totalCount"
@@ -1039,6 +1099,8 @@ onMounted(async () => {
                     @handleChecklistUpload="handleChecklistUpload" @openGalleryLightbox="openGalleryLightbox" />
             </template>
         </template>
+        <input id="photo-upload-input" ref="fileInput" accept="image/*,video/*" multiple
+            class="checklist-hidden-input" type="file" @change="handleFileChange">
         <GuestModal v-model="isGuestModalOpen" @enter="submitGuest" />
         <Camera v-model:isOpen="isCameraOpen" :active-moment="activeMoment" :eventDetails="eventDetails"
             :gallery-image="latestGalleryImage" :gallery-count="galleryCount" :capture-experience="captureMode"

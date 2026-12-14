@@ -2,6 +2,13 @@
 import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
 import { useRoute } from 'vue-router'
 import { getDemoPhotosCount } from '@/utils/demoDb'
+import {
+    requestDeviceOrientationPermission,
+    getScreenOrientationAngle,
+    computePhysicalAngleFromBetaGamma,
+    computeCaptureDeltaAngle,
+    drawOrientedVideoFrame,
+} from '@/utils/media'
 
 const props = defineProps({
     isOpen: {
@@ -134,6 +141,141 @@ const recordingSeconds = ref(0)
 let recordingTimer = null
 let mediaRecorder = null
 const recordedChunks = ref([])
+let recordingCanvasRafId = null
+let recordingCanvasStream = null
+let recordingDeltaAngle = 0
+let recordingIsSelfie = false
+
+// Device & screen orientation tracking (supports both portrait-locked tilt and auto-rotate)
+const physicalOrientationAngle = ref(0)
+const hasSensorOrientation = ref(false)
+const screenOrientationAngle = ref(getScreenOrientationAngle())
+const viewportSize = ref({
+    width: typeof window !== 'undefined' ? window.innerWidth : 0,
+    height: typeof window !== 'undefined' ? window.innerHeight : 0,
+})
+const videoDimensions = ref({ width: 0, height: 0 })
+
+const syncViewportAndScreenOrientation = () => {
+    if (typeof window === 'undefined') return
+    screenOrientationAngle.value = getScreenOrientationAngle()
+    viewportSize.value = {
+        width: window.innerWidth,
+        height: window.innerHeight,
+    }
+    if (videoElement.value?.videoWidth && videoElement.value?.videoHeight) {
+        videoDimensions.value = {
+            width: videoElement.value.videoWidth,
+            height: videoElement.value.videoHeight,
+        }
+    }
+}
+
+const handleDeviceOrientation = (event) => {
+    const nextAngle = computePhysicalAngleFromBetaGamma(
+        event?.beta,
+        event?.gamma,
+        physicalOrientationAngle.value,
+    )
+    if (nextAngle !== null) {
+        physicalOrientationAngle.value = nextAngle
+        hasSensorOrientation.value = true
+    }
+}
+
+const getCaptureDeltaAngle = () => {
+    const vWidth = videoElement.value?.videoWidth || videoDimensions.value.width || 0
+    const vHeight = videoElement.value?.videoHeight || videoDimensions.value.height || 0
+    return computeCaptureDeltaAngle({
+        physicalAngle: physicalOrientationAngle.value,
+        hasSensorReading: hasSensorOrientation.value,
+        screenAngle: screenOrientationAngle.value,
+        viewportWidth: viewportSize.value.width,
+        viewportHeight: viewportSize.value.height,
+        videoWidth: vWidth,
+        videoHeight: vHeight,
+    })
+}
+
+const liveDeltaAngle = computed(() => {
+    return computeCaptureDeltaAngle({
+        physicalAngle: physicalOrientationAngle.value,
+        hasSensorReading: hasSensorOrientation.value,
+        screenAngle: screenOrientationAngle.value,
+        viewportWidth: viewportSize.value.width,
+        viewportHeight: viewportSize.value.height,
+        videoWidth: videoDimensions.value.width,
+        videoHeight: videoDimensions.value.height,
+    })
+})
+
+const isLandscapeCapture = computed(() => {
+    const vW = videoDimensions.value.width
+    const vH = videoDimensions.value.height
+    const delta = liveDeltaAngle.value
+    const isQuarter = delta === 90 || delta === 270
+    if (vW > 0 && vH > 0) {
+        return isQuarter ? vH > vW : vW > vH
+    }
+    const screenIsLandscape = viewportSize.value.width > viewportSize.value.height
+    return isQuarter ? !screenIsLandscape : screenIsLandscape
+})
+
+// Rotate compact HUD icons smoothly when user tilts a portrait-locked phone
+const hudIconRotationStyle = computed(() => {
+    const delta = liveDeltaAngle.value
+    const cssDeg = delta === 270 ? -90 : delta
+    return {
+        transform: `rotate(${cssDeg}deg)`,
+        transition: 'transform 0.25s cubic-bezier(0.2, 0, 0.2, 1)',
+    }
+})
+
+let orientationListenersAttached = false
+const attachOrientationListeners = () => {
+    if (typeof window === 'undefined' || orientationListenersAttached) return
+    orientationListenersAttached = true
+    syncViewportAndScreenOrientation()
+    window.addEventListener('deviceorientation', handleDeviceOrientation, { passive: true })
+    window.addEventListener('orientationchange', syncViewportAndScreenOrientation, { passive: true })
+    window.addEventListener('resize', syncViewportAndScreenOrientation, { passive: true })
+    if (window.screen?.orientation?.addEventListener) {
+        window.screen.orientation.addEventListener('change', syncViewportAndScreenOrientation)
+    }
+}
+
+const detachOrientationListeners = () => {
+    if (typeof window === 'undefined' || !orientationListenersAttached) return
+    orientationListenersAttached = false
+    window.removeEventListener('deviceorientation', handleDeviceOrientation)
+    window.removeEventListener('orientationchange', syncViewportAndScreenOrientation)
+    window.removeEventListener('resize', syncViewportAndScreenOrientation)
+    if (window.screen?.orientation?.removeEventListener) {
+        window.screen.orientation.removeEventListener('change', syncViewportAndScreenOrientation)
+    }
+}
+
+const ensureOrientationPermission = () => {
+    // Best-effort iOS 13+ permission request inside a user gesture (no-op on Android/desktop or once resolved)
+    requestDeviceOrientationPermission().then((granted) => {
+        if (granted) attachOrientationListeners()
+    })
+}
+
+const cleanupRecordingCanvas = () => {
+    if (recordingCanvasRafId !== null) {
+        cancelAnimationFrame(recordingCanvasRafId)
+        recordingCanvasRafId = null
+    }
+    if (recordingCanvasStream) {
+        recordingCanvasStream.getVideoTracks().forEach((t) => {
+            try {
+                t.stop()
+            } catch { }
+        })
+        recordingCanvasStream = null
+    }
+}
 
 // Wedding watermark computed
 const weddingInitials = computed(() => props.wedding?.initials || 'K & J')
@@ -259,7 +401,14 @@ const startCameraStream = async () => {
             await nextTick()
             if (videoElement.value) {
                 videoElement.value.srcObject = stream
+                videoElement.value.onloadedmetadata = () => {
+                    syncViewportAndScreenOrientation()
+                }
+                videoElement.value.onresize = () => {
+                    syncViewportAndScreenOrientation()
+                }
                 await videoElement.value.play().catch(() => { })
+                syncViewportAndScreenOrientation()
             }
             applyHardwareZoom(currentZoom.value)
         }
@@ -304,33 +453,23 @@ const executeCapture = async () => {
             'https://lh3.googleusercontent.com/aida-public/AB6AXuAtugc2oDwyayarlJO8IfY0KvJE1t-Txs0OEHZIUXi0H29kBMKoVaHtrvXCg_u6ZTSk4htGJYBiWIv9oXQHWmHhBObhhwNp8IiGEZFLrWIjQAN6Dbjg4lq2CknxKewu2RidFIQaLD83ZtDjl8GOmewe9pBnqX_XoFRUNj0nEFWV3atRIeQroa2FQ44na1TzF-KDKTxmI_e-FdlJla9GpGDqzMj7G52Y8JjxXo1RK5-WSqdqhEhPAd7w'
 
         let capturedBlob = null
+        let capturedWidth = 1080
+        let capturedHeight = 1920
+        let capturedOrientation = 'portrait'
 
-        // Capture real frame from video element with digital zoom cropping if zoomed in
+        // Capture real frame from video element rotated to match the phone's physical orientation
         if (hasCameraFeed.value && videoElement.value) {
             try {
                 const canvas = document.createElement('canvas')
-                const vWidth = videoElement.value.videoWidth || 1080
-                const vHeight = videoElement.value.videoHeight || 1920
-                canvas.width = vWidth
-                canvas.height = vHeight
-                const ctx = canvas.getContext('2d')
-
-                if (cameraFacingMode.value === 'user') {
-                    ctx.translate(canvas.width, 0)
-                    ctx.scale(-1, 1)
-                }
-
-                // Apply digital zoom crop if zoom > 1
-                if (currentZoom.value > 1.0) {
-                    const z = currentZoom.value
-                    const sWidth = vWidth / z
-                    const sHeight = vHeight / z
-                    const sx = (vWidth - sWidth) / 2
-                    const sy = (vHeight - sHeight) / 2
-                    ctx.drawImage(videoElement.value, sx, sy, sWidth, sHeight, 0, 0, canvas.width, canvas.height)
-                } else {
-                    ctx.drawImage(videoElement.value, 0, 0, canvas.width, canvas.height)
-                }
+                const deltaDeg = getCaptureDeltaAngle()
+                const dims = drawOrientedVideoFrame(canvas, videoElement.value, {
+                    deltaDeg,
+                    isSelfie: cameraFacingMode.value === 'user',
+                    zoom: currentZoom.value,
+                })
+                capturedWidth = dims.width
+                capturedHeight = dims.height
+                capturedOrientation = dims.orientation
 
                 capturedUrl = canvas.toDataURL('image/jpeg', 0.85)
                 capturedBlob = await new Promise((resolve) => {
@@ -352,6 +491,9 @@ const executeCapture = async () => {
             isVideo: false,
             dataUrl: capturedUrl,
             blob: capturedBlob,
+            width: capturedWidth,
+            height: capturedHeight,
+            orientation: capturedOrientation,
             moment: props.activeMoment,
         })
     } finally {
@@ -429,10 +571,49 @@ const startVideoRecording = async () => {
         }
     }, 1000)
 
-    // Setup MediaRecorder
+    // Setup MediaRecorder (rotates via offscreen canvas when tilted on a portrait-locked phone)
+    cleanupRecordingCanvas()
+    recordingDeltaAngle = getCaptureDeltaAngle()
+    recordingIsSelfie = cameraFacingMode.value === 'user'
+
     try {
         let streamToRecord = mediaStream.value
-        if (!streamToRecord && videoElement.value && typeof videoElement.value.captureStream === 'function') {
+        const needsCanvasTransform =
+            hasCameraFeed.value &&
+            videoElement.value &&
+            (recordingDeltaAngle !== 0 || recordingIsSelfie || currentZoom.value > 1.0) &&
+            typeof HTMLCanvasElement !== 'undefined' &&
+            typeof HTMLCanvasElement.prototype.captureStream === 'function'
+
+        if (needsCanvasTransform) {
+            const recordCanvas = document.createElement('canvas')
+            const drawFrame = () => {
+                if (!videoElement.value || !isRecording.value) return
+                drawOrientedVideoFrame(recordCanvas, videoElement.value, {
+                    deltaDeg: recordingDeltaAngle,
+                    isSelfie: recordingIsSelfie,
+                    zoom: currentZoom.value,
+                    maxDimension: 1280,
+                })
+                recordingCanvasRafId = requestAnimationFrame(drawFrame)
+            }
+            // Draw initial frame synchronously so canvas has final dimensions before captureStream
+            drawOrientedVideoFrame(recordCanvas, videoElement.value, {
+                deltaDeg: recordingDeltaAngle,
+                isSelfie: recordingIsSelfie,
+                zoom: currentZoom.value,
+                maxDimension: 1280,
+            })
+            const canvasStream = recordCanvas.captureStream(30)
+            if (mediaStream.value) {
+                mediaStream.value.getAudioTracks().forEach((audioTrack) => {
+                    canvasStream.addTrack(audioTrack)
+                })
+            }
+            recordingCanvasStream = canvasStream
+            streamToRecord = canvasStream
+            recordingCanvasRafId = requestAnimationFrame(drawFrame)
+        } else if (!streamToRecord && videoElement.value && typeof videoElement.value.captureStream === 'function') {
             streamToRecord = videoElement.value.captureStream(30)
         }
 
@@ -455,6 +636,7 @@ const startVideoRecording = async () => {
             mediaRecorder.start(250)
         }
     } catch (err) {
+        cleanupRecordingCanvas()
         console.warn('[Camera] Failed to initialize MediaRecorder stream:', err)
     }
 }
@@ -473,32 +655,30 @@ const stopVideoRecording = async () => {
         navigator.vibrate(60)
     }
 
-    // Capture thumbnail image from current video frame
+    // Capture thumbnail image from current video frame in the locked recording orientation
     let thumbnailDataUrl = ''
+    let thumbWidth = 1080
+    let thumbHeight = 1920
+    let thumbOrientation = 'portrait'
     try {
         const canvas = document.createElement('canvas')
-        const vWidth = videoElement.value?.videoWidth || 1080
-        const vHeight = videoElement.value?.videoHeight || 1920
-        canvas.width = vWidth
-        canvas.height = vHeight
-        const ctx = canvas.getContext('2d')
         if (hasCameraFeed.value && videoElement.value) {
-            if (cameraFacingMode.value === 'user') {
-                ctx.translate(canvas.width, 0)
-                ctx.scale(-1, 1)
-            }
-            if (currentZoom.value > 1.0) {
-                const z = currentZoom.value
-                const sWidth = vWidth / z
-                const sHeight = vHeight / z
-                const sx = (vWidth - sWidth) / 2
-                const sy = (vHeight - sHeight) / 2
-                ctx.drawImage(videoElement.value, sx, sy, sWidth, sHeight, 0, 0, canvas.width, canvas.height)
-            } else {
-                ctx.drawImage(videoElement.value, 0, 0, canvas.width, canvas.height)
-            }
+            const dims = drawOrientedVideoFrame(canvas, videoElement.value, {
+                deltaDeg: recordingDeltaAngle,
+                isSelfie: recordingIsSelfie,
+                zoom: currentZoom.value,
+            })
+            thumbWidth = dims.width
+            thumbHeight = dims.height
+            thumbOrientation = dims.orientation
         } else {
+            canvas.width = 720
+            canvas.height = 1280
+            const ctx = canvas.getContext('2d')
             drawFallbackFrame(ctx, canvas.width, canvas.height)
+            thumbWidth = 720
+            thumbHeight = 1280
+            thumbOrientation = 'portrait'
         }
         thumbnailDataUrl = canvas.toDataURL('image/jpeg', 0.85)
     } catch (err) {
@@ -522,6 +702,7 @@ const stopVideoRecording = async () => {
     recordingSeconds.value = 0
 
     const finalizeAndEmit = (blob, mime) => {
+        cleanupRecordingCanvas()
         const safeMime = mime || 'video/mp4'
         const ext = safeMime.includes('webm') ? 'webm' : 'mp4'
         const fileName = `video_${Date.now()}.${ext}`
@@ -535,6 +716,9 @@ const stopVideoRecording = async () => {
             videoUrl: videoUrl,
             blob: blob,
             duration: duration,
+            width: thumbWidth,
+            height: thumbHeight,
+            orientation: thumbOrientation,
             moment: props.activeMoment,
             fileName: fileName,
             mimeType: safeMime,
@@ -562,6 +746,7 @@ const stopVideoRecording = async () => {
 // - PHOTO mode: triggers photo shutter
 // - VIDEO mode: starts recording if idle; if recording, pauses/stops recording and uploads!
 const triggerShutter = () => {
+    ensureOrientationPermission()
     if (activeCameraMode.value === 'PHOTO') {
         if (isCaptureLimitReached.value) return
         if (countdownSeconds.value !== null) return
@@ -644,6 +829,7 @@ const handleClose = () => {
 // TOUCH GESTURES: Pinch to Zoom & Swipe between PHOTO and VIDEO modes
 // ============================================================================
 const onTouchStart = (e) => {
+    ensureOrientationPermission()
     if (e.touches.length === 2) {
         // 2 fingers = Pinch to zoom
         isPinching.value = true
@@ -730,6 +916,7 @@ watch(
         if (val) {
             sessionCaptureCount.value = 0
             fetchLocalDemoCount()
+            attachOrientationListeners()
             nextTick(() => {
                 startCameraStream()
             })
@@ -737,6 +924,8 @@ watch(
             if (isRecording.value) {
                 stopVideoRecording()
             }
+            cleanupRecordingCanvas()
+            detachOrientationListeners()
             stopCameraStream()
             if (timerInterval) {
                 clearInterval(timerInterval)
@@ -752,6 +941,8 @@ onBeforeUnmount(() => {
     if (isRecording.value) {
         stopVideoRecording()
     }
+    cleanupRecordingCanvas()
+    detachOrientationListeners()
     stopCameraStream()
     if (timerInterval) {
         clearInterval(timerInterval)
@@ -790,9 +981,13 @@ onBeforeUnmount(() => {
                 <!-- TOP HUD BAR -->
                 <header class="camera-top-hud mt-2">
                     <div class="camera-top-controls">
+                        <span v-if="isLandscapeCapture" class="camera-orientation-pill">
+                            <span class="material-symbols-outlined">stay_current_landscape</span>
+                            <span>Landscape</span>
+                        </span>
                         <!-- Close Pill -->
                         <button aria-label="Return to Wedding Checklist" class="camera-hud-btn" type="button"
-                            @click="handleClose">
+                            :style="hudIconRotationStyle" @click="handleClose">
                             <span class="material-symbols-outlined">close</span>
                         </button>
                     </div>
@@ -862,17 +1057,20 @@ onBeforeUnmount(() => {
                     <!-- Lens Zoom Switcher: .5x, 1x, 2x (plus Pinch-to-Zoom feedback) -->
                     <div class="camera-zoom-row">
                         <button class="camera-zoom-btn"
-                            :class="{ 'is-active': selectedZoom === '.5' || currentZoom === 0.5 }" type="button"
+                            :class="{ 'is-active': selectedZoom === '.5' || currentZoom === 0.5 }"
+                            :style="hudIconRotationStyle" type="button"
                             @click="setZoom(0.5)">
                             .5x
                         </button>
                         <button class="camera-zoom-btn"
-                            :class="{ 'is-active': selectedZoom === '1×' || currentZoom === 1.0 }" type="button"
+                            :class="{ 'is-active': selectedZoom === '1×' || currentZoom === 1.0 }"
+                            :style="hudIconRotationStyle" type="button"
                             @click="setZoom(1.0)">
                             1x
                         </button>
                         <button class="camera-zoom-btn"
-                            :class="{ 'is-active': selectedZoom === '2' || currentZoom === 2.0 }" type="button"
+                            :class="{ 'is-active': selectedZoom === '2' || currentZoom === 2.0 }"
+                            :style="hudIconRotationStyle" type="button"
                             @click="setZoom(2.0)">
                             2x
                         </button>
@@ -905,7 +1103,7 @@ onBeforeUnmount(() => {
                     <div class="camera-controls-row">
                         <!-- Flip Camera -->
                         <button id="lensFlipBtn" aria-label="Switch Camera Lens" class="camera-flip-btn" type="button"
-                            :disabled="isRecording" @click="flipCamera">
+                            :style="hudIconRotationStyle" :disabled="isRecording" @click="flipCamera">
                             <span class="material-symbols-outlined">flip_camera_ios</span>
                         </button>
 
@@ -940,7 +1138,7 @@ onBeforeUnmount(() => {
 
                         <!-- Gallery Picker Preview (Hidden when recording, and hidden when captureExperience === 'quick') -->
                         <button v-if="!isRecording && !isQuickExperience" aria-label="View QRchive Reception Gallery"
-                            class="camera-gallery-btn" type="button" @click="openGallery">
+                            class="camera-gallery-btn" :style="hudIconRotationStyle" type="button" @click="openGallery">
                             <div class="camera-gallery-frame">
                                 <img alt="Recent candid guest moment" class="camera-gallery-img" :src="galleryImage" />
                                 <div class="camera-gallery-badge">
@@ -1084,5 +1282,51 @@ onBeforeUnmount(() => {
     height: 3rem;
     visibility: hidden;
     pointer-events: none;
+}
+
+.camera-orientation-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    margin-right: auto;
+    padding: 0.3rem 0.7rem;
+    border-radius: 9999px;
+    background-color: rgba(53, 47, 44, 0.65);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    color: #ffdea5;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+}
+
+.camera-orientation-pill .material-symbols-outlined {
+    font-size: 14px;
+}
+
+@media (orientation: landscape) and (max-height: 540px) {
+    .camera-top-hud {
+        padding: 0.5rem 1rem 0;
+        gap: 0.25rem;
+    }
+
+    .camera-mission-desc,
+    .camera-reticle-container,
+    .camera-home-indicator {
+        display: none;
+    }
+
+    .camera-bottom-cockpit {
+        padding: 0.5rem 0 0.75rem;
+    }
+
+    .camera-zoom-row {
+        margin-bottom: 0.35rem;
+    }
+
+    .camera-mode-dial {
+        margin-bottom: 0.5rem;
+    }
 }
 </style>

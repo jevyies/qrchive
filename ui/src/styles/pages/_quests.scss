@@ -679,9 +679,14 @@
   cursor: pointer;
   scroll-snap-align: start;
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.07);
-  transition: transform 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
+  transition: transform 0.2s ease, box-shadow 0.2s ease, background 0.2s ease, width 0.2s ease;
   background-color: #0f172a;
   box-sizing: border-box;
+
+  &.is-landscape {
+    flex: 0 0 194px;
+    width: 194px;
+  }
 
   &:not(.is-uploading):not(.is-success) {
     border: 1.5px solid #e2e8f0;
@@ -1214,6 +1219,11 @@
   box-sizing: border-box;
   isolation: isolate;
   transition: all 0.25s ease;
+
+  &.is-landscape {
+    width: 5.5rem;
+    height: 3.75rem;
+  }
 
   // Running border progress using StackOverflow ::after technique copying .quick-stack-border-frame electric blue theme
   &.is-uploading::after {

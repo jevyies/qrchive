@@ -51,6 +51,7 @@ const emit = defineEmits([
 ])
 const tabModel = ref('capture')
 const tempCaptureMode = ref(props.captureMode);
+const eventBoardRef = ref(null);
 
 const isCoupleEvent = computed(() => {
     const category = props.eventDetails?.eventCategory?.toLowerCase();
@@ -62,8 +63,14 @@ const isCoupleEvent = computed(() => {
 const openGalleryLightbox = ($event) => {
     emit('openGalleryLightbox', { ...$event, isLightboxDownloadable: tabModel.value === 'gallery' })
 }
+watch(() => props.captureMode, (value) => {
+    tempCaptureMode.value = value
+})
 watch(tempCaptureMode, (value) => {
     emit('update:captureMode', value)
+})
+defineExpose({
+    successDemoReset: () => eventBoardRef.value?.successDemoReset()
 })
 </script>
 <template>
@@ -121,15 +128,15 @@ watch(tempCaptureMode, (value) => {
                 :isCoupleEvent="isCoupleEvent" :isPressed="isPressed" @homepage="emit('goToHomePage')"
                 @get-started="emit('handleGetStarted')" />
             <template v-else-if="eventDetails?.token && hasGuestAuth">
-                <input id="photo-upload-input" ref="fileInput" accept="image/*,video/*" multiple
-                    class="checklist-hidden-input" type="file" @change="handleFileChange">
                 <EventBoard v-if="tabModel == 'capture'" ref="eventBoardRef" :eventDetails="eventDetails"
                     v-model:captureMode="tempCaptureMode" :isDemo="isDemo" :isUnlimited="isUnlimited"
                     :uploadedQuickPhotos="uploadedQuickPhotos" :moments="moments" :quickPhotosLeft="quickPhotosLeft"
                     :capturedCount="capturedCount" :totalCount="totalCount" :progressPercent="progressPercent"
-                    @reset-demo="emit('resetDemo')" @open-camera="emit('openCamera')"
-                    @open-lightbox="emit('openQuickPhotoLightbox')" @open-moment-lightbox="emit('openMomentLightbox')"
-                    @capture="emit('handleCameraCapture')" @upload-moment="emit('handleChecklistUpload')" />
+                    @reset-demo="emit('resetDemo')" @open-camera="emit('openCamera', $event)"
+                    @open-lightbox="emit('openQuickPhotoLightbox', $event)"
+                    @open-moment-lightbox="emit('openMomentLightbox', $event)"
+                    @capture="emit('handleCameraCapture', $event)"
+                    @upload-moment="emit('handleChecklistUpload', $event)" />
                 <LiveGallery :eventDetails="eventDetails" :isDemo="isDemo" v-if="tabModel == 'gallery'"
                     @open-lightbox="openGalleryLightbox" />
                 <EventTab v-model="tabModel" />

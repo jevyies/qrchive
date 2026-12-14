@@ -424,11 +424,9 @@ export const eventRoutes: FastifyPluginAsync = async (app) => {
 
     for (const item of mediaRows) {
       const isVideo = Boolean(
-        item.mimeType?.startsWith('video/') ||
-        item.fileName?.endsWith('.mp4') ||
-        item.fileName?.endsWith('.webm') ||
-        item.url?.endsWith('.mp4') ||
-        item.url?.endsWith('.webm')
+        item.mimeType?.toLowerCase().startsWith('video/') ||
+        /\.(mp4|webm|mov|m4v|3gp|mkv|avi)(?:$|\?)/i.test(item.fileName || '') ||
+        /\.(mp4|webm|mov|m4v|3gp|mkv|avi)(?:$|\?)/i.test(item.url || '')
       );
 
       if (isVideo) {

@@ -1067,6 +1067,10 @@
   pointer-events: none;
 }
 
+video.vault-lightbox__media {
+  pointer-events: auto;
+}
+
 .vault-lightbox__swipe-hint {
   position: absolute;
   bottom: 0.5rem;

@@ -12,6 +12,22 @@ import { enqueueZipArchiveJob, getZipArchiveJobStatus, ZIP_STORAGE_DIR } from '.
 import { authenticate, optionalAuthenticate } from '../middlewares/auth.middleware';
 import { wsManager } from '../services/websocket.service';
 
+const VIDEO_EXT_REGEX = /\.(mp4|webm|mov|m4v|3gp|mkv|avi)(?:$|\?)/i;
+
+function isVideoMedia(media: {
+  mimeType?: string | null;
+  fileName?: string | null;
+  url?: string | null;
+  storageKey?: string | null;
+}): boolean {
+  if (!media) return false;
+  if (media.mimeType && media.mimeType.toLowerCase().startsWith('video/')) return true;
+  if (media.fileName && VIDEO_EXT_REGEX.test(media.fileName)) return true;
+  if (media.url && VIDEO_EXT_REGEX.test(media.url)) return true;
+  if (media.storageKey && VIDEO_EXT_REGEX.test(media.storageKey)) return true;
+  return false;
+}
+
 /**
  * Formats a photo URL with Cloudflare Image Resizing parameters
  * When using a direct R2 public domain without CF Image Resizing, returns the direct public URL.
@@ -31,6 +47,7 @@ export function formatSimplifiedPhoto(photo: {
   storageKey?: string | null;
   storage_key?: string | null;
   uploadedBy?: string | null;
+  guestCode?: string | null;
   createdAt: string | Date;
   likesCount?: number;
   isLiked?: boolean;
@@ -46,13 +63,12 @@ export function formatSimplifiedPhoto(photo: {
   const domain = R2_PUBLIC_DOMAIN || 'https://photos.qrchive-events.com';
   const fullUrl = cleanKey ? `${domain}/${cleanKey}` : (photo.url && !photo.url.includes('/api/photos/') ? photo.url : '');
 
-  const isVideo = Boolean(
-    photo.mimeType?.startsWith('video/') ||
-    photo.fileName?.endsWith('.mp4') ||
-    photo.fileName?.endsWith('.webm') ||
-    fullUrl.endsWith('.mp4') ||
-    fullUrl.endsWith('.webm')
-  );
+  const isVideo = isVideoMedia({
+    mimeType: photo.mimeType,
+    fileName: photo.fileName,
+    url: fullUrl,
+    storageKey: cleanKey || photo.storageKey,
+  });
 
   let thumbnailUrl = '';
   if (isVideo && cleanKey) {
@@ -77,6 +93,7 @@ export function formatSimplifiedPhoto(photo: {
     thumbnailUrl,
     fullUrl,
     uploadedBy: uploadedByName,
+    guestCode: photo.guestCode || null,
     createdAt: createdAtStr,
     likesCount: Number(photo.likesCount || 0),
     likes: Number(photo.likesCount || 0),
@@ -105,6 +122,7 @@ export function formatSimplifiedGuestPhoto(photo: {
   storageKey?: string | null;
   storage_key?: string | null;
   uploadedBy?: string | null;
+  guestCode?: string | null;
   createdAt: string | Date;
   checklistId?: number | null;
   checklistName?: string | null;
@@ -120,13 +138,12 @@ export function formatSimplifiedGuestPhoto(photo: {
   const domain = R2_PUBLIC_DOMAIN || 'https://photos.qrchive-events.com';
   const fullUrl = cleanKey ? `${domain}/${cleanKey}` : (photo.url && !photo.url.includes('/api/photos/') ? photo.url : '');
 
-  const isVideo = Boolean(
-    photo.mimeType?.startsWith('video/') ||
-    photo.fileName?.endsWith('.mp4') ||
-    photo.fileName?.endsWith('.webm') ||
-    fullUrl.endsWith('.mp4') ||
-    fullUrl.endsWith('.webm')
-  );
+  const isVideo = isVideoMedia({
+    mimeType: photo.mimeType,
+    fileName: photo.fileName,
+    url: fullUrl,
+    storageKey: cleanKey || photo.storageKey,
+  });
 
   let thumbnailUrl = '';
   if (isVideo && cleanKey) {
@@ -151,6 +168,7 @@ export function formatSimplifiedGuestPhoto(photo: {
     thumbnailUrl,
     fullUrl,
     uploadedBy: uploadedByName,
+    guestCode: photo.guestCode || null,
     createdAt: createdAtStr,
     url: fullUrl,
     storageKey: cleanKey || photo.storageKey || null,
@@ -211,7 +229,7 @@ async function resolveSnapGuest(
     });
   }
 
-  if (!existingGuest) {
+  if (!existingGuest && (!guestCode || guestCode === 'guest')) {
     existingGuest = await db.query.snapGuests.findFirst({
       where: and(
         eq(snapGuests.eventId, eventId),
@@ -804,6 +822,7 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
       let batchProgress = null;
       let guestEventId = 0;
       let uploaderName = 'Guest';
+      let uploaderGuestCode: string | null = null;
       let eventToken = '';
 
       if (photo.uploadedBy) {
@@ -814,6 +833,7 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
         if (g) {
           guestEventId = g.eventId;
           uploaderName = g.name;
+          uploaderGuestCode = g.guestCode || null;
           eventToken = (g as any).event?.token || String(guestEventId);
         }
       }
@@ -824,6 +844,7 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
         url: photoUrl,
         storageKey: updatedPhoto.storageKey,
         uploadedBy: uploaderName,
+        guestCode: uploaderGuestCode,
         createdAt: updatedPhoto.createdAt,
         likesCount: 0,
         isLiked: false,
@@ -990,11 +1011,10 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
       const fileBuffer = await data.toBuffer();
       const fileName = data.filename || 'photo.jpg';
       const mimeType = data.mimetype || 'image/jpeg';
-      const isVideo = Boolean(
-        mimeType.startsWith('video/') ||
-        fileName.endsWith('.mp4') ||
-        fileName.endsWith('.webm')
-      );
+      const isVideo = isVideoMedia({
+        mimeType,
+        fileName,
+      });
       const storageKey = R2Service.generateStorageKey(eventId, fileName, {
         eventCode,
         guestCode,
@@ -1013,15 +1033,17 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
         });
       }
 
-      // If video, process and upload video thumbnail to R2
+      // If video, process and upload video thumbnail to R2 (validate data:image/ base64 so blob: URLs never write corrupt bytes)
       let thumbUrl = '';
       const rawThumbnail = fields.thumbnailBase64?.value || (request.headers['x-thumbnail-base64'] as string);
-      if (isVideo && rawThumbnail && typeof rawThumbnail === 'string') {
+      if (isVideo && rawThumbnail && typeof rawThumbnail === 'string' && rawThumbnail.startsWith('data:image/')) {
         try {
-          const base64Data = rawThumbnail.replace(/^data:[^;]+;base64,/, '');
+          const base64Data = rawThumbnail.replace(/^data:image\/[^;]+;base64,/, '');
           const thumbBuffer = Buffer.from(base64Data, 'base64');
-          const thumbStorageKey = storageKey.replace(/\.[^.]+$/, '_thumb.jpg');
-          thumbUrl = await R2Service.putObject(thumbStorageKey, thumbBuffer, 'image/jpeg');
+          if (thumbBuffer.length > 100) {
+            const thumbStorageKey = storageKey.replace(/\.[^.]+$/, '_thumb.jpg');
+            thumbUrl = await R2Service.putObject(thumbStorageKey, thumbBuffer, 'image/jpeg');
+          }
         } catch (err: any) {
           request.log.warn(err, 'Failed to upload video thumbnail to R2');
         }
@@ -1043,6 +1065,10 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
         fields.deviceName?.value,
         guestCode
       );
+      const resolvedGuestRecord = await db.query.snapGuests.findFirst({
+        where: eq(snapGuests.id, guestId),
+      });
+      const resolvedGuestCode = resolvedGuestRecord?.guestCode || guestCode || null;
 
       // If this is a checklist moment capture/replacement, remove existing entry from snap_photos and R2
       const deletedPhotoIds: number[] = [];
@@ -1082,11 +1108,12 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
           if (oldPhoto.storageKey) {
             try {
               await R2Service.deleteObject(oldPhoto.storageKey);
-              const isOldVid = Boolean(
-                oldPhoto.mimeType?.startsWith('video/') ||
-                oldPhoto.fileName?.endsWith('.mp4') ||
-                oldPhoto.fileName?.endsWith('.webm')
-              );
+              const isOldVid = isVideoMedia({
+                mimeType: oldPhoto.mimeType,
+                fileName: oldPhoto.fileName,
+                url: oldPhoto.url,
+                storageKey: oldPhoto.storageKey,
+              });
               if (isOldVid) {
                 const thumbKey = oldPhoto.storageKey.replace(/\.[^.]+$/, '_thumb.jpg');
                 await R2Service.deleteObject(thumbKey).catch(() => {});
@@ -1116,6 +1143,7 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
             data: {
               photoId: oldPhoto.id,
               checklistId: oldPhoto.checklistId,
+              guestCode: resolvedGuestCode,
               eventId,
             },
           });
@@ -1125,6 +1153,7 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
               data: {
                 photoId: oldPhoto.id,
                 checklistId: oldPhoto.checklistId,
+                guestCode: resolvedGuestCode,
                 eventId,
               },
             });
@@ -1152,6 +1181,7 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
         url: photoUrl,
         storageKey: newPhoto.storageKey,
         uploadedBy: uploader,
+        guestCode: resolvedGuestCode,
         createdAt: newPhoto.createdAt,
         likesCount: 0,
         isLiked: false,
@@ -1195,6 +1225,7 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
           ...simplifiedPhoto,
           eventId,
           uploadedBy: uploader,
+          guestCode: resolvedGuestCode,
           guestId,
         },
         replacedPhotoId: deletedPhotoIds[0] || null,
@@ -1299,6 +1330,7 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
         checklistName: snapChecklist.name,
         url: snapPhotos.url,
         uploadedBy: snapGuests.name,
+        guestCode: snapGuests.guestCode,
         guestId: snapGuests.id,
         deviceSerial: snapGuests.deviceSerial,
         deviceName: snapGuests.deviceName,
@@ -1329,6 +1361,7 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
         url: p.url,
         storageKey: p.storageKey,
         uploadedBy: p.uploadedBy,
+        guestCode: p.guestCode,
         createdAt: p.createdAt,
         likesCount: p.likesCount,
         isLiked: p.isLiked,
@@ -1446,6 +1479,7 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
           checklistName: snapChecklist.name,
           url: snapPhotos.url,
           uploadedBy: snapGuests.name,
+          guestCode: snapGuests.guestCode,
           guestId: snapGuests.id,
           deviceSerial: snapGuests.deviceSerial,
           deviceName: snapGuests.deviceName,
@@ -1474,6 +1508,7 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
           url: p.url,
           storageKey: p.storageKey,
           uploadedBy: p.uploadedBy,
+          guestCode: p.guestCode,
           createdAt: p.createdAt,
           checklistId: p.checklistId,
           checklistName: p.checklistName || (p.checklistId ? `Checklist #${p.checklistId}` : 'Quick Captures'),
@@ -1561,8 +1596,8 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
           deviceName: snapGuests.deviceName,
           createdAt: snapGuests.createdAt,
           totalMedia: sql<number>`count(${snapPhotos.id})::int`.as('total_media'),
-          totalPhotos: sql<number>`count(case when ${snapPhotos.mimeType} not like 'video/%' and coalesce(${snapPhotos.fileName}, '') not like '%.mp4' and coalesce(${snapPhotos.fileName}, '') not like '%.webm' then 1 else null end)::int`.as('total_photos'),
-          totalVideos: sql<number>`count(case when ${snapPhotos.mimeType} like 'video/%' or coalesce(${snapPhotos.fileName}, '') like '%.mp4' or coalesce(${snapPhotos.fileName}, '') like '%.webm' then 1 else null end)::int`.as('total_videos'),
+          totalPhotos: sql<number>`count(case when lower(coalesce(${snapPhotos.mimeType}, '')) not like 'video/%' and lower(coalesce(${snapPhotos.fileName}, '')) not like '%.mp4' and lower(coalesce(${snapPhotos.fileName}, '')) not like '%.webm' and lower(coalesce(${snapPhotos.fileName}, '')) not like '%.mov' and lower(coalesce(${snapPhotos.fileName}, '')) not like '%.m4v' then 1 else null end)::int`.as('total_photos'),
+          totalVideos: sql<number>`count(case when lower(coalesce(${snapPhotos.mimeType}, '')) like 'video/%' or lower(coalesce(${snapPhotos.fileName}, '')) like '%.mp4' or lower(coalesce(${snapPhotos.fileName}, '')) like '%.webm' or lower(coalesce(${snapPhotos.fileName}, '')) like '%.mov' or lower(coalesce(${snapPhotos.fileName}, '')) like '%.m4v' then 1 else null end)::int`.as('total_videos'),
           totalLikes: sql<number>`coalesce((SELECT count(*)::int FROM snap_photo_likes spl INNER JOIN snap_photos sp ON sp.id = spl.photo_id WHERE sp.uploaded_by = snap_guests.id), 0)`.as('total_likes'),
           firstUploadedAt: sql<string>`min(${snapPhotos.createdAt})`.as('first_uploaded_at'),
           latestUploadedAt: sql<string>`max(${snapPhotos.createdAt})`.as('latest_uploaded_at'),
@@ -1721,6 +1756,7 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
           checklistId: snapPhotos.checklistId,
           url: snapPhotos.url,
           uploadedBy: snapGuests.name,
+          guestCode: snapGuests.guestCode,
           guestId: snapGuests.id,
           deviceSerial: snapGuests.deviceSerial,
           deviceName: snapGuests.deviceName,
@@ -1784,13 +1820,12 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
 
         const group = groups.get(groupKey)!;
 
-        const isVid = Boolean(
-          p.mimeType?.startsWith('video/') ||
-          p.fileName?.endsWith('.mp4') ||
-          p.fileName?.endsWith('.webm') ||
-          p.url?.endsWith('.mp4') ||
-          p.url?.endsWith('.webm')
-        );
+        const isVid = isVideoMedia({
+          mimeType: p.mimeType,
+          fileName: p.fileName,
+          url: p.url,
+          storageKey: p.storageKey,
+        });
 
         if (isVid) {
           group.totalVideos += 1;
@@ -1971,6 +2006,7 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
           checklistName: snapChecklist.name,
           url: snapPhotos.url,
           uploadedBy: snapGuests.name,
+          guestCode: snapGuests.guestCode,
           guestId: snapGuests.id,
           fileName: snapPhotos.fileName,
           fileSize: snapPhotos.fileSize,
@@ -2434,13 +2470,13 @@ export const photoRoutes: FastifyPluginAsync = async (app) => {
           broadcastSent = true;
           wsManager.broadcastToEvent(guest.eventId, {
             type: 'photo_deleted',
-            data: { photoId: photo.id, checklistId: photo.checklistId },
+            data: { photoId: photo.id, checklistId: photo.checklistId, guestCode: guest.guestCode || null },
           });
           const evToken = (guest as any).event?.token;
           if (evToken && evToken !== String(guest.eventId)) {
             wsManager.broadcastToEvent(evToken, {
               type: 'photo_deleted',
-              data: { photoId: photo.id, checklistId: photo.checklistId },
+              data: { photoId: photo.id, checklistId: photo.checklistId, guestCode: guest.guestCode || null },
             });
           }
         }
